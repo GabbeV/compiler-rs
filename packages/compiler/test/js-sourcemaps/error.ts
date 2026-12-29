@@ -9,13 +9,13 @@ import SvelteOptionalProps from "./SvelteOptionalProps.svelte"
 ---
 
 <SvelteOptionalProps></SvelteOptionalProps>`;
-		const output = await testJSSourcemap(input, '<SvelteOptionalProps>');
+		const output = await testJSSourcemap(input, 'SvelteOptionalProps>');
 
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 5,
-			column: 0,
-			name: null,
+			column: 1,
+			name: 'SvelteOptionalProps',
 		});
 	});
 
@@ -27,22 +27,22 @@ import VueError from "./VueError.vue"
 
 <SvelteError></SvelteError>
 <VueError></VueError>`;
-		const svelte = await testJSSourcemap(input, '<SvelteError>');
+		const svelte = await testJSSourcemap(input, 'SvelteError>');
 
 		assert.deepStrictEqual(svelte, {
 			source: 'index.astro',
 			line: 6,
-			column: 0,
-			name: null,
+			column: 1,
+			name: 'SvelteError',
 		});
 
-		const vue = await testJSSourcemap(input, '<VueError>');
+		const vue = await testJSSourcemap(input, 'VueError>');
 
 		assert.deepStrictEqual(vue, {
 			source: 'index.astro',
 			line: 7,
-			column: 0,
-			name: null,
+			column: 1,
+			name: 'VueError',
 		});
 	});
 });

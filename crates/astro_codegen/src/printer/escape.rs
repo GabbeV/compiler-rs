@@ -65,20 +65,9 @@ pub fn escape_style_end_tags(s: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-/// Escape a string for embedding inside a `"..."` JS string literal.
-///
-/// Backslashes, then quotes, then newlines — in that order, so nothing is
-/// double-escaped. A `\` is doubled so it survives the Phase-2 codegen
-/// round-trip (else `pattern="^x\.y$"` collapses to `^x.y$`). Diverges from Go's
-/// `escapeDoubleQuote`, which escapes neither backslashes nor newlines.
-pub fn escape_double_quotes(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains(['\\', '"', '\n', '\r']) {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    let s = s.cow_replace('\\', "\\\\");
-    let s = s.cow_replace('"', "\\\"");
-    let s = s.cow_replace('\n', "\\n");
-    std::borrow::Cow::Owned(s.cow_replace('\r', "\\r").into_owned())
+pub(super) fn has_js_escape(s: &str) -> bool {
+    s.match_indices('\\')
+        .any(|(i, _)| escape_len(&s[i + 1..]).is_some())
 }
 
 /// Escape for a `"..."` JS string literal, leaving authored escapes for the runtime to resolve.
@@ -161,17 +150,6 @@ fn unicode_escape_len(s: &str) -> Option<usize> {
 
 fn is_hex(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Escape single quotes for embedding inside a `'...'` string.
-///
-/// Only escapes `'` — see [`escape_double_quotes`] for rationale on
-/// why backslashes are not escaped.
-pub fn escape_single_quote(s: &str) -> std::borrow::Cow<'_, str> {
-    if !s.contains('\'') {
-        return std::borrow::Cow::Borrowed(s);
-    }
-    std::borrow::Cow::Owned(s.cow_replace('\'', "\\'").into_owned())
 }
 
 /// Escape a string for use as an HTML attribute value inside a template literal.
@@ -423,46 +401,6 @@ mod tests {
         }
     }
 
-    // ---- escape_double_quotes ----
-
-    #[test]
-    fn double_quotes_basic() {
-        assert_eq!(escape_double_quotes("hello"), "hello");
-    }
-
-    #[test]
-    fn double_quotes_escapes_quotes() {
-        assert_eq!(escape_double_quotes(r#"say "hi""#), r#"say \"hi\""#);
-    }
-
-    #[test]
-    fn double_quotes_empty() {
-        assert_eq!(escape_double_quotes(""), "");
-    }
-
-    #[test]
-    fn double_quotes_only_quotes() {
-        assert_eq!(escape_double_quotes(r#""""#), r#"\"\""#);
-    }
-
-    #[test]
-    fn double_quotes_escapes_backslash() {
-        assert_eq!(escape_double_quotes("a\\b"), "a\\\\b");
-        // backslash before quote, so the `\` isn't doubled into the escaped quote
-        assert_eq!(escape_double_quotes("a\\\"b"), "a\\\\\\\"b");
-    }
-
-    #[test]
-    fn double_quotes_escapes_newlines() {
-        // raw newlines (e.g. from prettier-plugin-classnames) become `\n`/`\r`
-        assert_eq!(escape_double_quotes("a\nb"), "a\\nb");
-        assert_eq!(escape_double_quotes("a\r\nb"), "a\\r\\nb");
-        assert_eq!(
-            escape_double_quotes("some-class\n  another-class"),
-            "some-class\\n  another-class"
-        );
-    }
-
     #[test]
     fn keeping_escapes_leaves_authored_escapes_untouched() {
         for input in [
@@ -484,6 +422,7 @@ mod tests {
             "\\0",
             "\\0a",
         ] {
+            assert!(has_js_escape(input));
             let result = escape_double_quotes_keeping_escapes(input);
             assert_eq!(
                 &*result, input,
@@ -510,6 +449,7 @@ mod tests {
             ("\\u{}", "\\\\u{}"),
             ("\\u{110000}", "\\\\u{110000}"),
         ] {
+            assert!(!has_js_escape(input));
             assert_eq!(
                 &*escape_double_quotes_keeping_escapes(input),
                 expected,
@@ -558,6 +498,7 @@ mod tests {
 
     #[test]
     fn keeping_escapes_consecutive_and_multibyte() {
+        assert!(has_js_escape(r"héllo\.é\n"));
         assert_eq!(&*escape_double_quotes_keeping_escapes("\\n\\n"), "\\n\\n");
         // an escaped backslash must not turn its neighbour into an escape
         assert_eq!(&*escape_double_quotes_keeping_escapes("a\\\\nb"), "a\\\\nb");
@@ -569,28 +510,6 @@ mod tests {
             &*escape_double_quotes_keeping_escapes("héllo\\.é"),
             "héllo\\\\.é"
         );
-    }
-
-    // ---- escape_single_quote ----
-
-    #[test]
-    fn single_quote_basic() {
-        assert_eq!(escape_single_quote("hello"), "hello");
-    }
-
-    #[test]
-    fn single_quote_escapes_quotes() {
-        assert_eq!(escape_single_quote("it's"), "it\\'s");
-    }
-
-    #[test]
-    fn single_quote_empty() {
-        assert_eq!(escape_single_quote(""), "");
-    }
-
-    #[test]
-    fn single_quote_preserves_backslash() {
-        assert_eq!(escape_single_quote("a\\b"), "a\\b");
     }
 
     // ---- escape_html_attribute ----

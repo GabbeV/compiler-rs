@@ -9,8 +9,8 @@ use oxc_ast::ast::*;
 use crate::css_scoping;
 use crate::scanner::{get_jsx_attribute_name, get_jsx_element_name, is_equal_jsx_attribute_name};
 
-use super::escape::escape_double_quotes;
-use super::{AstroCodegen, expr_to_string};
+use super::AstroCodegen;
+use oxc_span::{GetSpan, SPAN};
 
 /// Metadata about an extractable `<style>` block in an Astro component.
 ///
@@ -165,34 +165,14 @@ impl<'a> AstroCodegen<'a> {
         }
     }
 
-    /// Print CSS import statements, one per extracted `<style>` tag.
-    /// Format: `import "filename?astro&type=style&index=N&lang.css";`
-    pub(super) fn print_css_imports(&mut self) {
-        if self.extracted_css.is_empty() {
-            return;
-        }
-        let filename = self
-            .options
-            .filename
-            .clone()
-            .unwrap_or_else(|| "<stdin>".to_string());
-
-        for i in 0..self.extracted_css.len() {
-            self.println(&format!(
-                "import \"{filename}?astro&type=style&index={i}&lang.css\";"
-            ));
-        }
-    }
-
     /// Check if a `<style>` element should be extracted (removed from template
     /// and its CSS emitted separately).
     ///
     /// A `<style>` is extracted unless:
     /// - It has `is:inline` (render as raw HTML)
     /// - It has `set:html` or `set:text` (directive-driven content)
-    /// - It is inside an `<svg>`, `<noscript>`, or other non-hoistable context
-    ///   (approximated by checking element_depth — styles at depth 0 are always
-    ///   hoisted; the Go compiler has a more precise `IsHoistable` check)
+    ///
+    /// Callers exclude non-hoistable contexts such as `<svg>`, `<noscript>` and `<template>`.
     pub(super) fn should_extract_style(&self, el: &JSXElement<'a>) -> bool {
         let attrs = &el.opening_element.attributes;
 
@@ -202,7 +182,7 @@ impl<'a> AstroCodegen<'a> {
         }
 
         // Don't extract if has set:html or set:text
-        if Self::extract_set_directive(attrs).is_some() {
+        if Self::set_directive(attrs).is_some() {
             return false;
         }
 
@@ -276,11 +256,12 @@ impl<'a> AstroCodegen<'a> {
                 match &attr.value {
                     Some(JSXAttributeValue::StringLiteral(lit)) => {
                         self.define_vars_values
-                            .push(format!("'{}'", lit.value.as_str()));
+                            .push((attr.name.span(), self.js.string(lit.value.as_str())));
                     }
                     Some(JSXAttributeValue::ExpressionContainer(expr)) => {
                         if let Some(e) = expr.expression.as_expression() {
-                            self.define_vars_values.push(expr_to_string(e));
+                            let value = self.lower(e);
+                            self.define_vars_values.push((attr.name.span(), value));
                         }
                     }
                     _ => {}
@@ -291,46 +272,30 @@ impl<'a> AstroCodegen<'a> {
         false
     }
 
-    /// Print the merged `style` value expression for `define:vars` injection.
-    ///
-    /// Combines the element's existing `style` value (if any) with `$$definedVars`.
-    /// Only the value is printed; each caller wraps it for its own output:
-    /// - HTML elements: `${$$addAttribute(<value>, "style")}`
-    /// - Custom-element props: `"style":(<value>)`
-    ///
-    /// Value shapes by `style` attribute kind:
-    /// - none / empty / non-expression → `$$definedVars`
-    /// - quoted `style="v"` → `` `${"v"}; ${$$definedVars}` ``
-    /// - object `style={{…}}` → `[{…},$$definedVars]`
-    /// - shorthand / template literal / other expression → `` `${expr}; ${$$definedVars}` ``
-    pub(super) fn print_define_vars_style_value(&mut self, attr: &JSXAttribute<'a>) {
-        match &attr.value {
-            None => self.print("$$definedVars"),
-            Some(JSXAttributeValue::StringLiteral(lit)) => {
-                let escaped = escape_double_quotes(lit.value.as_str());
-                self.print_parts(["`${\"", escaped.as_ref(), "\"}; ${$$definedVars}`"]);
-            }
+    pub(super) fn define_vars_style_value(&mut self, attr: &JSXAttribute<'a>) -> Expression<'a> {
+        let js = self.js;
+        let vars = js.id("$$definedVars");
+        let value = match &attr.value {
+            Some(JSXAttributeValue::StringLiteral(_)) => self.attr_value(attr),
             Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                match expr.expression.as_expression() {
-                    Some(e @ Expression::ObjectExpression(_)) => {
-                        // Strip parentheses if present (oxc wraps objects in parens
-                        // to avoid ambiguity with block statements).
-                        let expr_str = expr_to_string(e);
-                        let obj_str = expr_str
-                            .trim()
-                            .strip_prefix('(')
-                            .and_then(|s| s.strip_suffix(')'))
-                            .unwrap_or(expr_str.trim());
-                        self.print_parts(["[", obj_str, ",$$definedVars]"]);
-                    }
-                    Some(e) => {
-                        let expr_str = expr_to_string(e);
-                        self.print_parts(["`${", expr_str.as_str(), "}; ${$$definedVars}`"]);
-                    }
-                    None => self.print("$$definedVars"),
-                }
+                let Some(expr) = expr.expression.as_expression() else {
+                    return vars;
+                };
+                self.lower(expr)
             }
-            _ => self.print("$$definedVars"),
+            _ => return vars,
+        };
+        if matches!(value, Expression::ObjectExpression(_)) {
+            return js.array([value, vars]);
         }
+        js.0.expression_template_literal(
+            SPAN,
+            js.0.vec_from_array([
+                js.quasi("", false),
+                js.quasi("; ", false),
+                js.quasi("", true),
+            ]),
+            js.0.vec_from_array([value, vars]),
+        )
     }
 }

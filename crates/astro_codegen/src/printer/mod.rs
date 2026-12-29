@@ -6,20 +6,18 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use oxc_allocator::Allocator;
+use oxc_ast::AstBuilder;
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
-use oxc_codegen::{Codegen, Context, Gen, GenExpr};
-use oxc_data_structures::code_buffer::CodeBuffer;
 use oxc_span::{GetSpan, Span};
-use oxc_syntax::precedence::Precedence;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use crate::options::CompactMode;
 use crate::scanner::{
     AstroScanner, ScanResult, get_jsx_element_name, is_component_name, is_custom_element,
     is_equal_jsx_attribute_name, is_extracted_hoisted_script,
 };
-use crate::{SourcemapOption, TransformOptions};
+use crate::{Diagnostic, SourcemapOption, TransformOptions};
 use whitespace::{TextPosition, collapse_html, collapse_jsx};
 
 /// Records whether an AST subtree contains a construct that needs an `async`
@@ -71,8 +69,8 @@ impl AwaitDetector {
         children.iter().any(Self::found_in_child)
     }
 
-    fn found_in_refs<'a>(children: &[&JSXChild<'a>]) -> bool {
-        children.iter().copied().any(Self::found_in_child)
+    fn found_in_refs<'a>(children: &[&mut JSXChild<'a>]) -> bool {
+        children.iter().any(|child| Self::found_in_child(child))
     }
 }
 
@@ -80,6 +78,8 @@ mod components;
 mod elements;
 mod escape;
 mod expressions;
+mod js;
+mod module;
 pub mod result;
 mod slots;
 mod style;
@@ -103,40 +103,10 @@ pub use result::{
 pub use style::{StyleBlock, extract_styles};
 
 // Bring escape helpers into scope for use inside this file.
-use escape::{
-    escape_double_quotes, escape_single_quote, escape_style_end_tags, escape_template_literal,
-};
+use escape::{escape_style_end_tags, escape_template_literal};
 
 // Bring element helpers into scope for use inside this file.
 use elements::is_head_element;
-
-// Bring sourcemap builder into scope.
-use sourcemap_builder::AstroSourcemapBuilder;
-
-//
-// These free functions wrap `oxc_codegen::Codegen` to convert AST nodes into
-// source-text strings.  They replace the repetitive
-//     `Codegen::new()` → `print_expr` / `print` → `into_source_text()`
-// pattern that was duplicated 10+ times across the printer submodules.
-
-/// Convert an expression AST node to a JavaScript source string.
-pub fn expr_to_string(expr: &(impl GenExpr + ?Sized)) -> String {
-    let mut codegen = Codegen::new();
-    expr.print_expr(
-        &mut codegen,
-        Precedence::Lowest,
-        Context::default().with_typescript(),
-    );
-    codegen.into_source_text()
-}
-
-/// Convert an AST node that implements [`Gen`] (e.g. `Statement`,
-/// `VariableDeclaration`, `BindingPattern`) to a JavaScript source string.
-pub fn gen_to_string(node: &(impl Gen + ?Sized)) -> String {
-    let mut codegen = Codegen::new();
-    node.print(&mut codegen, Context::default().with_typescript());
-    codegen.into_source_text()
-}
 
 /// Runtime function names used in generated code.
 mod runtime {
@@ -166,8 +136,8 @@ mod runtime {
 /// Transform an Astro AST into JavaScript code.
 ///
 /// This is the primary entry point for code generation. It runs the scanner
-/// (analysis pass) and printer (code generation pass) in sequence, then strips
-/// TypeScript syntax from the output.
+/// (analysis pass), lowers the template to an Oxc program, then strips
+/// TypeScript before printing JavaScript.
 ///
 /// ```ignore
 /// let allocator = Allocator::default();
@@ -193,8 +163,9 @@ pub fn transform<'a>(
 pub struct AstroCodegen<'a> {
     allocator: &'a Allocator,
     options: TransformOptions,
-    /// Output buffer
-    code: CodeBuffer,
+    diagnostics: Vec<Diagnostic>,
+    js: js::Js<'a>,
+    template: expressions::Template<'a>,
     /// Source text of the original Astro file
     source_text: &'a str,
     /// Result from the scanner pass
@@ -206,24 +177,17 @@ pub struct AstroCodegen<'a> {
     /// Track if we've seen an explicit <head> element (which uses $$renderHead)
     has_explicit_head: bool,
     /// Collected module imports for metadata
-    module_imports: Vec<ModuleImport>,
+    module_imports: Vec<ModuleImport<'a>>,
     /// Map of component names to their import specifiers (for client:only resolution)
     component_imports: FxHashMap<String, ComponentImportInfo>,
     /// When true, skip printing slot="..." attributes on elements (used for conditional slots)
     skip_slot_attribute: bool,
-    /// When true, a slot-aware arrow's concise-body object literal is wrapped in
-    /// parens (used when spreading `.map()` results into `$$mergeSlots`).
-    wrap_arrow_slot_object: bool,
-    /// Current script index for $$renderScript URLs
-    script_index: usize,
-    /// Current element nesting depth (0 = root level)
-    element_depth: usize,
+    /// Hoisted scripts in URL index order, including calls deferred to the end of the component.
+    script_spans: Vec<Span>,
     /// Counter for generating unique transition hashes
     transition_counter: usize,
     /// Base hash for the source file (computed once)
     source_hash: String,
-    /// Sourcemap builder (present when `options.sourcemap` is enabled)
-    sourcemap_builder: Option<AstroSourcemapBuilder<'a>>,
     /// Collected CSS strings from extracted `<style>` elements (scoped).
     /// Each entry corresponds to one `<style>` tag.
     extracted_css: Vec<String>,
@@ -243,23 +207,19 @@ pub struct AstroCodegen<'a> {
     /// for all descendant text nodes.
     raw_element_depth: usize,
     /// Collected `define:vars` expression values from `<style>` elements.
-    /// Each entry is the raw JS expression string (e.g., `{color:'green'}`).
-    define_vars_values: Vec<String>,
-    /// Whether any element has received `$$definedVars` style injection.
-    define_vars_injected: bool,
+    define_vars_values: Vec<(Span, Expression<'a>)>,
     /// Counter for the current extractable style index during prescan.
     /// Used to look up preprocessed style content from `options.preprocessed_styles`.
     style_extraction_index: usize,
 }
 
 /// Information about an imported module for metadata.
-#[derive(Debug, Clone)]
-struct ModuleImport {
+#[derive(Debug)]
+struct ModuleImport<'a> {
     specifier: String,
     /// Variable name for the namespace import (e.g., `$$module1`)
-    namespace_var: String,
-    /// Import assertion string (e.g., `{type:"json"}`)
-    assertion: String,
+    namespace_var: &'a str,
+    assertion: Option<&'a WithClause<'a>>,
 }
 
 /// Information about an imported component.
@@ -300,21 +260,12 @@ impl<'a> AstroCodegen<'a> {
             Self::to_base32_like(hasher.finish())
         };
 
-        // Initialize sourcemap builder if requested
-        let sourcemap_builder = if options.sourcemap.is_enabled() {
-            let path = options.filename.as_deref().unwrap_or("<stdin>");
-            Some(AstroSourcemapBuilder::new(
-                std::path::Path::new(path),
-                source_text,
-            ))
-        } else {
-            None
-        };
-
         Self {
             allocator,
             options,
-            code: CodeBuffer::default(),
+            diagnostics: Vec::new(),
+            js: js::Js(AstBuilder::new(allocator)),
+            template: Default::default(),
             source_text,
             scan_result,
             in_head: false,
@@ -323,19 +274,15 @@ impl<'a> AstroCodegen<'a> {
             module_imports: Vec::new(),
             component_imports: FxHashMap::default(),
             skip_slot_attribute: false,
-            wrap_arrow_slot_object: false,
-            script_index: 0,
-            element_depth: 0,
+            script_spans: Vec::new(),
             transition_counter: 0,
             source_hash,
-            sourcemap_builder,
             extracted_css: Vec::new(),
             has_scoped_styles: false,
             in_non_hoistable: false,
             in_expression: false,
             raw_element_depth: 0,
             define_vars_values: Vec::new(),
-            define_vars_injected: false,
             style_extraction_index: 0,
         }
     }
@@ -390,126 +337,9 @@ impl<'a> AstroCodegen<'a> {
         }
     }
 
-    /// Async prefix for the component wrapper (and `set:*` slots), which enclose
-    /// the whole file, so the file-level `has_await` flag is the right signal.
-    fn get_async_prefix(&self) -> &'static str {
-        Self::async_prefix(self.scan_result.has_await)
-    }
-
-    fn async_prefix(has_await: bool) -> &'static str {
-        if has_await { "async " } else { "" }
-    }
-
-    /// Get the slot callback parameter list.
-    fn get_slot_params(&self) -> &'static str {
-        if self.options.result_scoped_slot {
-            "($$result) => "
-        } else {
-            "() => "
-        }
-    }
-
-    fn print(&mut self, s: &str) {
-        self.code.print_str(s);
-    }
-
-    fn println(&mut self, s: &str) {
-        self.code.print_str(s);
-        self.code.print_char('\n');
-    }
-
-    /// Prints `parts` concatenated, no allocation (unlike `format!`).
-    fn print_parts<const N: usize>(&mut self, parts: [&str; N]) {
-        self.code.print_strs_array(parts);
-    }
-
-    /// Print the arrow function header: async prefix, params, ` => `.
-    /// The caller prints the body.
-    fn print_arrow_params(&mut self, arrow: &ArrowFunctionExpression<'a>) {
-        self.print_arrow_params_with_async(arrow, arrow.r#async);
-    }
-
-    /// Like [`Self::print_arrow_params`] but with explicit control over the
-    /// `async` prefix, so a mapped-slot callback can drop an inert `async`.
-    fn print_arrow_params_with_async(
-        &mut self,
-        arrow: &ArrowFunctionExpression<'a>,
-        emit_async: bool,
-    ) {
-        if emit_async {
-            self.print("async ");
-        }
-        let needs_parens = arrow.params.items.len() != 1
-            || arrow.params.rest.is_some()
-            || arrow
-                .params
-                .items
-                .first()
-                .map(|p| {
-                    !matches!(p.pattern, BindingPattern::BindingIdentifier(_))
-                        || p.initializer.is_some()
-                        || p.type_annotation.is_some()
-                        || p.optional
-                })
-                .unwrap_or(true);
-
-        if needs_parens {
-            self.print("(");
-        }
-        self.print_formal_parameters(&arrow.params);
-        if needs_parens {
-            self.print(")");
-        }
-        self.print(" => ");
-    }
-
-    /// Record a sourcemap mapping for a `Span` (uses `span.start`).
-    fn add_source_mapping_for_span(&mut self, span: Span) {
-        if let Some(ref mut sm) = self.sourcemap_builder {
-            sm.add_source_mapping_for_span(self.code.as_bytes(), span);
-        }
-    }
-
-    /// Print a multi-line string and record a source mapping at the start of
-    /// each line so that every intermediate line has a Phase 1 token.
-    ///
-    /// This is needed for expressions that `oxc_codegen::Codegen` expands
-    /// across multiple lines (e.g. `[1, 2, 3]` → three lines).  Without
-    /// per-line mappings, Phase 2 composition's `lookup_token` (which only
-    /// searches within a single line) returns `None` for those lines and the
-    /// mapping is lost.
-    fn print_multiline_with_mappings(&mut self, text: &str, span: Span) {
-        if span.is_empty() || self.sourcemap_builder.is_none() {
-            // No sourcemap — just print the text directly.
-            self.print(text);
-            return;
-        }
-
-        let mut first = true;
-        for line in text.split('\n') {
-            if !first {
-                self.code.print_char('\n');
-                // Record a mapping at the start of this new line, pointing
-                // back to the expression's original span.  Uses `_force` to
-                // bypass the consecutive-position dedup (all lines map to the
-                // same original byte offset).
-                if let Some(ref mut sm) = self.sourcemap_builder {
-                    sm.add_source_mapping_force(self.code.as_bytes(), span.start);
-                }
-            }
-            first = false;
-            self.code.print_str(line);
-        }
-    }
-
     /// Build the JavaScript output from an Astro AST.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the intermediate or final code exceeds `isize::MAX` lines
-    /// (impossible in practice for source files).
     pub fn build(mut self, root: &'a AstroRoot<'a>) -> TransformResult {
-        self.print_astro_root(root);
+        let program = self.program(root);
 
         let scripts = self.scan_result.hoisted_scripts.clone();
 
@@ -546,28 +376,14 @@ impl<'a> AstroCodegen<'a> {
             || !self.scan_result.server_deferred_components.is_empty();
         let contains_head = self.has_explicit_head;
         let scope = self.source_hash.clone();
-        let intermediate_code = self.code.into_string();
-        let phase1_sourcemap = self.sourcemap_builder.take();
-        let source_path = self.options.filename.as_deref().unwrap_or("<stdin>");
-
-        // Strip TypeScript from the intermediate code.  When a sourcemap is
-        // requested we also ask the stripper to produce an intermediate→final
-        // sourcemap (phase2) so we can compose it with the Phase 1 map below.
-        let generate_sourcemap = phase1_sourcemap.is_some();
-        let (mut code, phase2_map) =
-            typescript::strip_typescript(self.allocator, &intermediate_code, generate_sourcemap);
-
-        // Compose Phase 1 (astro codegen) and Phase 2 (TS stripping) sourcemaps.
-        // This is independent of stripping: you can strip without a sourcemap,
-        // and the compose step is a no-op when no sourcemap was requested.
-        let sourcemap = sourcemap_builder::compose_sourcemaps(
-            &intermediate_code,
-            &code,
-            phase2_map,
-            phase1_sourcemap,
-            source_path,
-            self.source_text,
+        let path = self.options.filename.as_deref().unwrap_or("<stdin>");
+        let (mut code, sourcemap) = typescript::generate(
+            self.allocator,
+            program,
+            self.options.sourcemap.is_enabled().then_some(path),
         );
+        let sourcemap =
+            sourcemap.map(|map| sourcemap_builder::normalize(map, self.source_text, path));
 
         // Apply sourcemap mode: inline, both, or external.
         let sourcemap_mode = self.options.sourcemap;
@@ -594,7 +410,7 @@ impl<'a> AstroCodegen<'a> {
             map,
             scope,
             style_error: Vec::new(),
-            diagnostics: Vec::new(),
+            diagnostics: self.diagnostics,
             css,
             scripts,
             hydrated_components,
@@ -604,570 +420,90 @@ impl<'a> AstroCodegen<'a> {
             propagation,
         }
     }
-
-    fn print_astro_root(&mut self, root: &'a AstroRoot<'a>) {
-        // Pre-scan: extract styles from the template so we know the CSS count
-        // before printing. This walks the AST to find <style> elements,
-        // extracts their CSS, applies scoping, and stores in self.extracted_css.
-        self.prescan_styles(&root.body);
-
-        // 1. Print internal imports
-        self.print_internal_imports();
-
-        // 2. Extract and print user imports from frontmatter.
-        // CSS imports come AFTER user imports (matching Go compiler order) so that
-        // component CSS is ordered before the page's own CSS in the final bundle.
-        let (imports, exports, other_statements) =
-            self.split_frontmatter(root.frontmatter.as_deref());
-
-        // Print user imports
-        for import in &imports {
-            self.print_statement(import);
-        }
-
-        // Blank line after user imports
-        if !imports.is_empty() {
-            self.println("");
-        }
-
-        // 2b. Print CSS imports (one per extracted style) — after user imports so that
-        // component stylesheets imported by user code precede this page's own styles.
-        if !self.options.inline_component_assets {
-            self.print_css_imports();
-        }
-
-        // 3. Print namespace imports for modules (for metadata) - skip client:only components
-        self.print_namespace_imports();
-
-        // 4. Print metadata export
-        if imports.is_empty() {
-            self.println("");
-        }
-        self.print_metadata();
-
-        // 5. Print top-level Astro global if needed
-        if self.scan_result.uses_astro_global {
-            self.print_top_level_astro();
-        }
-
-        // 6. Print hoisted exports (after $$Astro, before component)
-        for export_stmt in &exports {
-            self.print_statement(export_stmt);
-        }
-
-        // 7. Print the component
-        let component_name = get_component_name(self.options.filename.as_deref());
-        self.print_component_wrapper(&other_statements, &root.body, &component_name);
-
-        // 8. Print default export
-        self.println(&format!("export default {component_name};"));
-    }
-
-    fn print_internal_imports(&mut self) {
-        let url = self.options.get_internal_url().to_string();
-
-        self.println("import {");
-        self.println(&format!("  {},", runtime::FRAGMENT));
-        self.println(&format!("  render as {},", runtime::RENDER));
-        self.println(&format!("  createAstro as {},", runtime::CREATE_ASTRO));
-        self.println(&format!(
-            "  createComponent as {},",
-            runtime::CREATE_COMPONENT
-        ));
-        self.println(&format!(
-            "  renderComponent as {},",
-            runtime::RENDER_COMPONENT
-        ));
-        self.println(&format!("  renderHead as {},", runtime::RENDER_HEAD));
-        self.println(&format!(
-            "  maybeRenderHead as {},",
-            runtime::MAYBE_RENDER_HEAD
-        ));
-        self.println(&format!("  unescapeHTML as {},", runtime::UNESCAPE_HTML));
-        self.println(&format!("  renderSlot as {},", runtime::RENDER_SLOT));
-        self.println(&format!("  mergeSlots as {},", runtime::MERGE_SLOTS));
-        self.println(&format!("  addAttribute as {},", runtime::ADD_ATTRIBUTE));
-        self.println(&format!(
-            "  spreadAttributes as {},",
-            runtime::SPREAD_ATTRIBUTES
-        ));
-        self.println(&format!(
-            "  defineStyleVars as {},",
-            runtime::DEFINE_STYLE_VARS
-        ));
-        self.println(&format!(
-            "  defineScriptVars as {},",
-            runtime::DEFINE_SCRIPT_VARS
-        ));
-        self.println(&format!(
-            "  renderTransition as {},",
-            runtime::RENDER_TRANSITION
-        ));
-        self.println(&format!(
-            "  createTransitionScope as {},",
-            runtime::CREATE_TRANSITION_SCOPE
-        ));
-        self.println(&format!("  renderScript as {},", runtime::RENDER_SCRIPT));
-        if self.scan_result.has_template_element {
-            self.println(&format!("  templateEnter as {},", runtime::TEMPLATE_ENTER));
-            self.println(&format!("  templateExit as {},", runtime::TEMPLATE_EXIT));
-        }
-        if !self.options.has_resolve_path() {
-            self.println(&format!("  createMetadata as {}", runtime::CREATE_METADATA));
-        }
-        self.println(&format!("}} from \"{url}\";"));
-
-        if self.scan_result.uses_transitions {
-            let url = self
-                .options
-                .transitions_animation_url
-                .as_deref()
-                .unwrap_or("transitions.css");
-            self.println(&format!("import \"{url}\";"));
-        }
-    }
-
-    fn print_namespace_imports(&mut self) {
-        if self.module_imports.is_empty() || self.options.has_resolve_path() {
-            return;
-        }
-
-        for i in 0..self.module_imports.len() {
-            if self.module_imports[i].assertion == "{}" {
-                let line = format!(
-                    "import * as {} from \"{}\";",
-                    self.module_imports[i].namespace_var, self.module_imports[i].specifier
-                );
-                self.println(&line);
-            } else {
-                let line = format!(
-                    "import * as {} from \"{}\" assert {};",
-                    self.module_imports[i].namespace_var,
-                    self.module_imports[i].specifier,
-                    self.module_imports[i].assertion
-                );
-                self.println(&line);
-            }
-        }
-        self.println("");
-    }
-
-    fn print_metadata(&mut self) {
-        if self.options.has_resolve_path() {
-            return;
-        }
-
-        // Build modules array
-        let modules_str = if self.module_imports.is_empty() {
-            "[]".to_string()
-        } else {
-            let items: Vec<String> = self
-                .module_imports
-                .iter()
-                .map(|m| {
-                    format!(
-                        "{{ module: {}, specifier: \"{}\", assert: {} }}",
-                        m.namespace_var, m.specifier, m.assertion
-                    )
-                })
-                .collect();
-            format!("[{}]", items.join(", "))
-        };
-
-        // Build hydrated components array
-        let hydrated_str = if self.scan_result.hydrated_components.is_empty() {
-            "[]".to_string()
-        } else {
-            let custom_elements: Vec<String> = self
-                .scan_result
-                .hydrated_components
-                .iter()
-                .filter(|c| c.is_custom_element)
-                .map(|c| format!("\"{}\"", c.name))
-                .collect();
-
-            let regular_components = self
-                .scan_result
-                .hydrated_components
-                .iter()
-                .filter(|c| !c.is_custom_element)
-                .rev()
-                .map(|c| c.name.clone());
-
-            let mut items = custom_elements;
-            items.extend(regular_components);
-            format!("[{}]", items.join(","))
-        };
-
-        // Build client-only components array
-        let client_only_str = {
-            let scan_client_only = &self.scan_result.client_only_components;
-            if scan_client_only.is_empty() {
-                "[]".to_string()
-            } else {
-                let mut seen = FxHashSet::default();
-                let mut items = Vec::new();
-                for h in scan_client_only {
-                    let root = if let Some(dot_pos) = h.name.find('.') {
-                        &h.name[..dot_pos]
-                    } else {
-                        h.name.as_str()
-                    };
-                    if let Some(info) = self.component_imports.get(root)
-                        && seen.insert(info.specifier.clone())
-                    {
-                        items.push(format!("\"{}\"", info.specifier));
-                    }
-                }
-                format!("[{}]", items.join(", "))
-            }
-        };
-
-        // Build hydration directives set
-        let directives_str = if self.scan_result.hydration_directives.is_empty() {
-            "new Set([])".to_string()
-        } else {
-            let items: Vec<String> = self
-                .scan_result
-                .hydration_directives
-                .iter()
-                .map(|s| format!("\"{s}\""))
-                .collect();
-            format!("new Set([{}])", items.join(", "))
-        };
-
-        // Build hoisted scripts array
-        let hoisted_str = if self.scan_result.hoisted_scripts.is_empty() {
-            "[]".to_string()
-        } else {
-            let items: Vec<String> = self
-                .scan_result
-                .hoisted_scripts
-                .iter()
-                .map(|script| match script.script_type {
-                    HoistedScriptType::Inline => {
-                        let code = script.code.as_deref().unwrap_or("");
-                        let escaped = escape_template_literal(code);
-                        format!("{{ type: \"inline\", value: `{escaped}` }}")
-                    }
-                    HoistedScriptType::External => {
-                        let src = script.src.as_deref().unwrap_or("");
-                        let escaped = escape_single_quote(src);
-                        format!("{{ type: \"external\", src: '{escaped}' }}")
-                    }
-                })
-                .collect();
-            if items.is_empty() {
-                "[]".to_string()
-            } else {
-                format!("[{}]", items.join(", "))
-            }
-        };
-
-        let metadata_url = match &self.options.filename {
-            Some(f) => format!("\"{}\"", escape_single_quote(f)),
-            None => "import.meta.url".to_string(),
-        };
-
-        self.println(&format!(
-            "export const $$metadata = {}({}, {{ modules: {}, hydratedComponents: {}, clientOnlyComponents: {}, hydrationDirectives: {}, hoisted: {} }});",
-            runtime::CREATE_METADATA,
-            metadata_url,
-            modules_str,
-            hydrated_str,
-            client_only_str,
-            directives_str,
-            hoisted_str
-        ));
-        self.println("");
-    }
-
-    fn print_top_level_astro(&mut self) {
-        let astro_global_args = self
-            .options
-            .astro_global_args
-            .as_deref()
-            .unwrap_or("\"https://astro.build\"");
-
-        self.println(&format!(
-            "const $$Astro = {}({});",
-            runtime::CREATE_ASTRO,
-            astro_global_args
-        ));
-        self.println("const Astro = $$Astro;");
-    }
-
     /// Split frontmatter into three categories:
     /// - imports: import declarations (hoisted to top of module)
     /// - exports: export declarations (hoisted after metadata, before component)
     /// - other: regular statements (inside component function)
-    fn split_frontmatter<'b>(
+    fn split_frontmatter(
         &mut self,
-        frontmatter: Option<&'b AstroFrontmatter<'a>>,
+        frontmatter: Option<&'a AstroFrontmatter<'a>>,
     ) -> (
-        Vec<&'b Statement<'a>>,
-        Vec<&'b Statement<'a>>,
-        Vec<&'b Statement<'a>>,
-    )
-    where
-        'a: 'b,
-    {
+        Vec<&'a Statement<'a>>,
+        Vec<&'a Statement<'a>>,
+        Vec<&'a Statement<'a>>,
+    ) {
         let mut imports = Vec::new();
         let mut exports = Vec::new();
         let mut other = Vec::new();
 
-        if let Some(fm) = frontmatter {
-            let mut module_counter = 1;
-
-            for stmt in &fm.program.body {
-                if matches!(
-                    stmt,
-                    Statement::ExportNamedDeclaration(_)
-                        | Statement::ExportDefaultDeclaration(_)
-                        | Statement::ExportAllDeclaration(_)
-                ) {
+        let Some(fm) = frontmatter else {
+            return (imports, exports, other);
+        };
+        for stmt in &fm.program.body {
+            let import = match stmt {
+                Statement::ImportDeclaration(import) => import,
+                Statement::ExportNamedDeclaration(_)
+                | Statement::ExportDefaultDeclaration(_)
+                | Statement::ExportAllDeclaration(_) => {
                     exports.push(stmt);
                     continue;
                 }
-
-                if let Statement::ImportDeclaration(import) = stmt {
-                    let source = import.source.value.as_str();
-
-                    if import.import_kind == ImportOrExportKind::Type {
-                        imports.push(stmt);
-                    } else {
-                        if let Some(specifiers) = &import.specifiers {
-                            for spec in specifiers {
-                                match spec {
-                                    ImportDeclarationSpecifier::ImportDefaultSpecifier(
-                                        default_spec,
-                                    ) => {
-                                        let local_name =
-                                            default_spec.local.name.as_str().to_string();
-                                        self.component_imports.insert(
-                                            local_name,
-                                            ComponentImportInfo {
-                                                specifier: source.to_string(),
-                                                export_name: "default".to_string(),
-                                                is_namespace: false,
-                                            },
-                                        );
-                                    }
-                                    ImportDeclarationSpecifier::ImportSpecifier(named_spec) => {
-                                        let local_name = named_spec.local.name.as_str().to_string();
-                                        let imported_name =
-                                            named_spec.imported.name().as_str().to_string();
-                                        self.component_imports.insert(
-                                            local_name,
-                                            ComponentImportInfo {
-                                                specifier: source.to_string(),
-                                                export_name: imported_name,
-                                                is_namespace: false,
-                                            },
-                                        );
-                                    }
-                                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(
-                                        ns_spec,
-                                    ) => {
-                                        let local_name = ns_spec.local.name.as_str().to_string();
-                                        self.component_imports.insert(
-                                            local_name,
-                                            ComponentImportInfo {
-                                                specifier: source.to_string(),
-                                                export_name: "*".to_string(),
-                                                is_namespace: true,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        // Only skip the import if ALL specifiers are exclusively client:only
-                        // (i.e. they appear with client:only but NOT with any other directive).
-                        // If a component is used with both client:only and e.g. client:load,
-                        // it needs to be imported for SSR rendering.
-                        let is_client_only_import = if let Some(specifiers) = &import.specifiers {
-                            !specifiers.is_empty()
-                                && specifiers.iter().all(|spec| {
-                                    let local_name = match spec {
-                                        ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                                            s.local.name.as_str()
-                                        }
-                                        ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                                            s.local.name.as_str()
-                                        }
-                                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                                            s.local.name.as_str()
-                                        }
-                                    };
-                                    self.scan_result
-                                        .client_only_component_names
-                                        .contains(local_name)
-                                        && !self
-                                            .scan_result
-                                            .referenced_bindings
-                                            .contains(local_name)
-                                })
-                        } else {
-                            false
-                        };
-
-                        let is_bare_css_import =
-                            import.specifiers.is_none() && is_css_specifier(source);
-
-                        if is_client_only_import {
-                            // Client:only component imports are not needed at runtime
-                        } else if is_bare_css_import {
-                            imports.push(stmt);
-                        } else {
-                            imports.push(stmt);
-                            let namespace_var = format!("$$module{module_counter}");
-
-                            let assertion = if let Some(with_clause) = &import.with_clause {
-                                let items: Vec<String> = with_clause
-                                    .with_entries
-                                    .iter()
-                                    .map(|attr| {
-                                        let key = match &attr.key {
-                                            oxc_ast::ast::ImportAttributeKey::Identifier(id) => {
-                                                id.name.as_str().to_string()
-                                            }
-                                            oxc_ast::ast::ImportAttributeKey::StringLiteral(
-                                                lit,
-                                            ) => format!("\"{}\"", lit.value.as_str()),
-                                        };
-                                        format!("{}:\"{}\"", key, attr.value.value.as_str())
-                                    })
-                                    .collect();
-                                format!("{{{}}}", items.join(","))
-                            } else {
-                                "{}".to_string()
-                            };
-
-                            self.module_imports.push(ModuleImport {
-                                specifier: source.to_string(),
-                                namespace_var,
-                                assertion,
-                            });
-                            module_counter += 1;
-                        }
-                    }
-                } else {
+                _ => {
                     other.push(stmt);
+                    continue;
                 }
+            };
+            if import.import_kind == ImportOrExportKind::Type {
+                imports.push(stmt);
+                continue;
+            }
+
+            let source = import.source.value.as_str();
+            if let Some(specifiers) = &import.specifiers {
+                for spec in specifiers {
+                    let (export_name, is_namespace) = match spec {
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => ("default", false),
+                        ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => ("*", true),
+                        ImportDeclarationSpecifier::ImportSpecifier(named) => {
+                            (named.imported.name().as_str(), false)
+                        }
+                    };
+                    self.component_imports.insert(
+                        spec.local().name.to_string(),
+                        ComponentImportInfo {
+                            specifier: source.to_string(),
+                            export_name: export_name.to_string(),
+                            is_namespace,
+                        },
+                    );
+                }
+
+                // Mixed imports and bindings also referenced by server code must stay in the module.
+                if !specifiers.is_empty()
+                    && specifiers.iter().all(|spec| {
+                        let local = spec.local().name.as_str();
+                        self.scan_result.client_only_component_names.contains(local)
+                            && !self.scan_result.referenced_bindings.contains(local)
+                    })
+                {
+                    continue;
+                }
+            }
+
+            imports.push(stmt);
+            let is_bare_css_import = import.specifiers.is_none() && is_css_specifier(source);
+            if !self.options.has_resolve_path() && !is_bare_css_import {
+                self.module_imports.push(ModuleImport {
+                    specifier: source.to_string(),
+                    namespace_var: self
+                        .allocator
+                        .alloc_str(&format!("$$module{}", self.module_imports.len() + 1)),
+                    assertion: import.with_clause.as_deref(),
+                });
             }
         }
 
         (imports, exports, other)
-    }
-
-    fn print_statement(&mut self, stmt: &Statement<'_>) {
-        let span = stmt.span();
-        let raw = &self.source_text[span.start as usize..span.end as usize];
-        let raw = raw.trim_end_matches('\n');
-
-        // First line gets the normal span mapping.
-        self.add_source_mapping_for_span(span);
-
-        let mut offset: u32 = 0;
-        let mut first = true;
-        for line in raw.split('\n') {
-            if !first {
-                self.code.print_char('\n');
-                // Map this line to its actual position in the original source.
-                if let Some(ref mut sm) = self.sourcemap_builder {
-                    sm.add_source_mapping_force(self.code.as_bytes(), span.start + offset);
-                }
-            }
-            first = false;
-            self.code.print_str(line);
-            // +1 for the '\n' delimiter between lines.
-            // Line is a substring of a Span, which is bounded by u32.
-            offset += u32::try_from(line.len()).expect("line length exceeds u32") + 1;
-        }
-        self.code.print_char('\n');
-    }
-
-    fn print_component_wrapper(
-        &mut self,
-        statements: &[&'a Statement<'a>],
-        body: &[JSXChild<'a>],
-        component_name: &str,
-    ) {
-        let async_prefix = self.get_async_prefix();
-        self.println(&format!(
-            "const {} = {}({}({}, $$props, $$slots) => {{",
-            component_name,
-            runtime::CREATE_COMPONENT,
-            async_prefix,
-            runtime::RESULT
-        ));
-
-        if self.scan_result.uses_astro_global {
-            self.println(&format!(
-                "const Astro = {}.createAstro($$props, $$slots);",
-                runtime::RESULT
-            ));
-            self.println(&format!("Astro.self = {component_name};"));
-        }
-
-        self.println("");
-
-        for stmt in statements {
-            self.print_statement(stmt);
-        }
-
-        if !statements.is_empty() {
-            self.println("");
-        }
-
-        // Emit $$definedVars declaration if define:vars is present on any <style>
-        if !self.define_vars_values.is_empty() {
-            let joined = self.define_vars_values.join(",");
-            self.println(&format!(
-                "const $$definedVars = {}([{}]);",
-                runtime::DEFINE_STYLE_VARS,
-                joined
-            ));
-        }
-
-        self.print("return ");
-        self.print(runtime::RENDER);
-        self.print("`");
-
-        if self.options.inline_component_assets {
-            self.print_inline_component_styles();
-        }
-
-        if self.needs_maybe_render_head_at_start(body) {
-            self.print_parts(["${", runtime::MAYBE_RENDER_HEAD, "(", runtime::RESULT, ")}"]);
-            self.render_head_inserted = true;
-        }
-
-        self.print_jsx_body_children(body);
-
-        if self.options.inline_component_assets {
-            self.print_inline_component_scripts();
-        }
-
-        self.println("`;");
-
-        let filename_part = match &self.options.filename {
-            Some(f) => format!("'{}'", escape_single_quote(f)),
-            None => "undefined".to_string(),
-        };
-        // Head propagation is enabled for both transition directives AND server:defer components.
-        // (server:defer does NOT set uses_transitions — that's transition-specific — but still
-        // needs the "self" propagation arg so that <head> content is forwarded correctly.)
-        let propagation = if self.scan_result.uses_transitions
-            || !self.scan_result.server_deferred_components.is_empty()
-        {
-            "\"self\""
-        } else {
-            "undefined"
-        };
-        self.println(&format!("}}, {filename_part}, {propagation});"));
     }
 
     fn print_inline_component_styles(&mut self) {
@@ -1180,26 +516,9 @@ impl<'a> AstroCodegen<'a> {
         }
     }
 
-    fn print_inline_component_scripts(&mut self) {
-        let filename = self
-            .options
-            .filename
-            .as_deref()
-            .unwrap_or("/src/pages/index.astro");
-        let filename = escape_double_quotes(filename).into_owned();
-
-        for index in 0..self.script_index {
-            self.print_parts(["${", runtime::RENDER_SCRIPT, "(", runtime::RESULT, ",\""]);
-            self.print(&filename);
-            self.print("?astro&type=script&index=");
-            self.print(&index.to_string());
-            self.print("&lang.ts\")}");
-        }
-    }
-
     /// Print JSX children, skipping leading (and in compact mode, trailing)
     /// whitespace-only text nodes.
-    fn print_jsx_body_children(&mut self, children: &[JSXChild<'a>]) {
+    fn print_jsx_body_children(&mut self, children: &mut [JSXChild<'a>]) {
         // Find the index of the first non-whitespace-only non-doctype child
         let first_real_idx = children.iter().position(|c| match c {
             JSXChild::Text(t) => !t.value.trim().is_empty(),
@@ -1207,7 +526,7 @@ impl<'a> AstroCodegen<'a> {
             _ => true,
         });
         let remaining = match first_real_idx {
-            Some(i) => &children[i..],
+            Some(i) => &mut children[i..],
             None => return, // all whitespace / doctypes
         };
 
@@ -1222,15 +541,14 @@ impl<'a> AstroCodegen<'a> {
             })
             .map(|i| i + 1) // exclusive end
             .unwrap_or(remaining.len());
-        let remaining = &remaining[..last_real_idx];
+        let remaining = &mut remaining[..last_real_idx];
 
         // The newline a source file usually ends with must not reach the template.
-        match remaining.split_last() {
+        match remaining.split_last_mut() {
             Some((JSXChild::Text(text), rest)) => {
                 self.print_jsx_children_compact(rest);
                 let trimmed = text.value.trim_end();
                 if !trimmed.is_empty() {
-                    self.add_source_mapping_for_span(text.span);
                     self.print(&escape_template_literal(trimmed));
                 }
             }
@@ -1306,16 +624,18 @@ impl<'a> AstroCodegen<'a> {
     /// Insert `$$maybeRenderHead` if needed before an HTML element.
     fn maybe_insert_render_head(&mut self, name: &str) {
         if self.needs_render_head(name) {
-            self.print_parts(["${", runtime::MAYBE_RENDER_HEAD, "(", runtime::RESULT, ")}"]);
+            self.interpolate(
+                self.js
+                    .call(runtime::MAYBE_RENDER_HEAD, [self.js.id(runtime::RESULT)]),
+            );
             self.render_head_inserted = true;
         }
     }
 
     /// Dispatch printing a single JSX child node.
-    fn print_jsx_child(&mut self, child: &JSXChild<'a>) {
+    fn print_jsx_child(&mut self, child: &mut JSXChild<'a>) {
         match child {
             JSXChild::Text(text) => {
-                self.add_source_mapping_for_span(text.span);
                 self.print(&escape_template_literal(text.value.as_str()));
             }
             JSXChild::Element(el) => {
@@ -1338,7 +658,6 @@ impl<'a> AstroCodegen<'a> {
                 // Doctype is typically stripped in the output
             }
             JSXChild::AstroComment(comment) => {
-                self.add_source_mapping_for_span(comment.span);
                 self.print("<!--");
                 self.print(&escape_template_literal(comment.value.as_str()));
                 self.print("-->");
@@ -1347,7 +666,6 @@ impl<'a> AstroCodegen<'a> {
     }
 
     fn print_jsx_text_with_pos(&mut self, text: &JSXText<'a>, pos: TextPosition) {
-        self.add_source_mapping_for_span(text.span);
         let value = text.value.as_str();
         match self.options.compact {
             CompactMode::Disabled => {
@@ -1374,24 +692,28 @@ impl<'a> AstroCodegen<'a> {
     /// When compact mode is active, this method provides each text node with
     /// context about its siblings (lone child detection, whitespace-insensitive
     /// parent).  When compact is disabled, it falls through to `print_jsx_child`.
-    fn print_jsx_children_compact(&mut self, children: &[JSXChild<'a>]) {
-        let refs: Vec<&JSXChild<'a>> = children.iter().collect();
-        self.print_jsx_children_compact_refs(&refs, false);
+    fn print_jsx_children_compact(&mut self, children: &mut [JSXChild<'a>]) {
+        let mut refs: Vec<_> = children.iter_mut().collect();
+        self.print_jsx_children_compact_refs(&mut refs, false);
     }
 
-    fn print_jsx_children_compact_refs(&mut self, children: &[&JSXChild<'a>], in_slot_body: bool) {
+    fn print_jsx_children_compact_refs(
+        &mut self,
+        children: &mut [&mut JSXChild<'a>],
+        in_slot_body: bool,
+    ) {
         let compact = self.options.compact;
 
         // Pre-compute which children will be extracted (produce no output),
         // so we can exclude them from whitespace decisions.
         let extracted: Vec<bool> = children
             .iter()
-            .map(|&c| self.is_extracted_child(c))
+            .map(|c| self.is_extracted_child(c))
             .collect();
 
         if compact == CompactMode::Disabled {
-            for (i, child) in children.iter().enumerate() {
-                if let JSXChild::Text(text) = *child {
+            for i in 0..children.len() {
+                if let JSXChild::Text(text) = &*children[i] {
                     // Skip whitespace-only text nodes at the edge of visible content,
                     // but never inside <pre> and friends, where every byte is significant.
                     if self.raw_element_depth == 0
@@ -1402,7 +724,7 @@ impl<'a> AstroCodegen<'a> {
                     }
                 }
 
-                self.print_jsx_child(child);
+                self.print_jsx_child(children[i]);
             }
             return;
         }
@@ -1411,7 +733,7 @@ impl<'a> AstroCodegen<'a> {
         let invisible: Vec<bool> = children
             .iter()
             .enumerate()
-            .map(|(i, &c)| {
+            .map(|(i, c)| {
                 extracted[i]
                     || self.is_hoisted_script_child(c)
                     || matches!(c, JSXChild::AstroComment(_))
@@ -1426,8 +748,8 @@ impl<'a> AstroCodegen<'a> {
             })
             .count();
 
-        for (i, child) in children.iter().enumerate() {
-            if let JSXChild::Text(text) = *child {
+        for i in 0..children.len() {
+            if let JSXChild::Text(text) = &*children[i] {
                 // Skip whitespace-only text nodes at the edge of visible content,
                 // but never inside <pre> and friends, where every byte is significant.
                 if self.raw_element_depth == 0
@@ -1438,7 +760,7 @@ impl<'a> AstroCodegen<'a> {
                 }
                 // A component may render `<slot />` into a whitespace-sensitive context.
                 if in_slot_body && compact == CompactMode::Jsx && !text.value.trim().is_empty() {
-                    self.print_jsx_child(child);
+                    self.print_jsx_child(children[i]);
                     continue;
                 }
                 let is_lone = visible_count == 1;
@@ -1447,7 +769,7 @@ impl<'a> AstroCodegen<'a> {
                 };
                 self.print_jsx_text_with_pos(text, pos);
             } else {
-                self.print_jsx_child(child);
+                self.print_jsx_child(children[i]);
             }
         }
     }
@@ -1482,7 +804,7 @@ impl<'a> AstroCodegen<'a> {
     }
 
     /// Dispatch a JSX element to either component or HTML element printing.
-    fn print_jsx_element(&mut self, el: &JSXElement<'a>) {
+    fn print_jsx_element(&mut self, el: &mut JSXElement<'a>) {
         let name = get_jsx_element_name(&el.opening_element.name);
 
         // Skip styles already pulled out by prescan. Those in svg/noscript/template
@@ -1508,20 +830,19 @@ impl<'a> AstroCodegen<'a> {
                 {
                     return match &attr.value {
                         Some(JSXAttributeValue::StringLiteral(lit)) => {
-                            Some(format!("'{}'", lit.value.as_str()))
+                            Some(self.js.string(lit.value.as_str()))
                         }
                         Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                            expr.expression.as_expression().map(expr_to_string)
+                            expr.expression.as_expression().map(|expr| self.lower(expr))
                         }
                         _ => None,
-                    };
+                    }
+                    .map(|expr| (attr.name.span(), expr));
                 }
                 None
             });
 
-            if let Some(define_vars_expr) = define_vars_expr {
-                self.add_source_mapping_for_span(el.opening_element.span);
-
+            if let Some((span, define_vars_expr)) = define_vars_expr {
                 let is_module = el.opening_element.attributes.iter().any(|attr| {
                     if let JSXAttributeItem::Attribute(attr) = attr
                         && is_equal_jsx_attribute_name(&attr.name, "type")
@@ -1565,26 +886,19 @@ impl<'a> AstroCodegen<'a> {
                 // print_html_attributes skips the compiler directives
                 // (define:vars, is:inline, …) itself.
                 self.print("<script");
-                self.print_html_attributes(&el.opening_element.attributes, None, false);
+                self.print_html_attributes(&mut el.opening_element, None, false);
                 self.print(">");
 
-                if is_module {
-                    // type="module" — no IIFE, just prepend $$defineScriptVars
-                    // (imports are illegal inside functions)
-                    self.print("${");
-                    self.print(runtime::DEFINE_SCRIPT_VARS);
-                    self.print("(");
-                    self.print(&define_vars_expr);
-                    self.print(")}");
-                    self.print(&escape_template_literal(&text_content));
-                } else {
-                    // No type="module" — wrap in IIFE
-                    self.print("(function(){${");
-                    self.print(runtime::DEFINE_SCRIPT_VARS);
-                    self.print("(");
-                    self.print(&define_vars_expr);
-                    self.print(")}");
-                    self.print(&escape_template_literal(&text_content));
+                if !is_module {
+                    self.print("(function(){");
+                }
+                self.interpolate(self.js.call_at(
+                    span,
+                    runtime::DEFINE_SCRIPT_VARS,
+                    [define_vars_expr],
+                ));
+                self.print(&escape_template_literal(&text_content));
+                if !is_module {
                     self.print("})();");
                 }
                 self.print("</script>");
@@ -1594,44 +908,25 @@ impl<'a> AstroCodegen<'a> {
 
         // Handle <script> elements that should be hoisted
         if name == "script" && !self.in_non_hoistable && is_extracted_hoisted_script(el) {
-            self.add_source_mapping_for_span(el.opening_element.span);
-
-            let filename = self
-                .options
-                .filename
-                .clone()
-                .unwrap_or_else(|| "/src/pages/index.astro".to_string());
-            let index = self.script_index;
-            self.script_index += 1;
+            let index = self.script_spans.len();
+            self.script_spans.push(el.opening_element.name.span());
 
             if self.options.inline_component_assets {
                 return;
             }
 
-            self.print("${");
-            self.print(runtime::RENDER_SCRIPT);
-            self.print("(");
-            self.print(runtime::RESULT);
-            self.print(",\"");
-            self.print(&filename);
-            self.print("?astro&type=script&index=");
-            self.print(&index.to_string());
-            self.print("&lang.ts\")}");
+            self.render_script(index);
             return;
         }
 
         let is_component = is_component_name(&name);
         let is_custom = is_custom_element(&name);
 
-        self.element_depth += 1;
-
         if is_component || is_custom {
             self.print_component_element(el, &name);
         } else {
             self.print_html_element(el, &name);
         }
-
-        self.element_depth -= 1;
     }
 }
 
@@ -1644,7 +939,7 @@ impl<'a> AstroCodegen<'a> {
 /// because what is emitted renders nothing (HTML comments). Whitespace that only
 /// separates such a child from an edge would show up as a spurious space, so the
 /// scan looks straight through them.
-fn is_edge_whitespace(children: &[&JSXChild<'_>], invisible: &[bool], idx: usize) -> bool {
+fn is_edge_whitespace(children: &[&mut JSXChild<'_>], invisible: &[bool], idx: usize) -> bool {
     let is_ignorable = |i: usize, c: &JSXChild<'_>| -> bool {
         invisible[i]
             || matches!(c, JSXChild::AstroScript(_) | JSXChild::AstroDoctype(_))

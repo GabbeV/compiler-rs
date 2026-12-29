@@ -18,7 +18,6 @@ oxc_ast = { workspace = true }
 oxc_ast_visit = { workspace = true }
 oxc_codegen = { workspace = true, features = ["sourcemap"] }
 oxc_diagnostics = { workspace = true }
-oxc_data_structures = { workspace = true, features = ["code_buffer"] }
 oxc_parser = { workspace = true, features = ["astro"] }
 oxc_semantic = { workspace = true }
 oxc_span = { workspace = true }

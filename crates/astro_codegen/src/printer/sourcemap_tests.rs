@@ -136,7 +136,7 @@ fn test_sourcemap_has_sources_content() {
 
 #[test]
 fn test_sourcemap_has_mappings() {
-    let source = "<h1>Hello</h1>";
+    let source = "<h1>{title}</h1>";
     let result = compile_astro_with_sourcemap(source);
     let parsed: serde_json::Value = serde_json::from_str(&result.map).unwrap();
     let mappings = parsed["mappings"]
@@ -220,8 +220,9 @@ fn test_sourcemap_with_inline_component_assets() {
     let parsed: serde_json::Value = serde_json::from_str(&result.map).unwrap();
     assert_eq!(parsed["sourcesContent"][0], source);
     assert!(
-        sm.get_tokens().any(|token| token.get_src_line() == 1),
-        "component body should map to its original source line"
+        sm.get_tokens()
+            .any(|token| token.get_src_line() == 2 && token.get_src_col() == 1),
+        "the deferred renderScript call should map to the script name"
     );
 }
 
@@ -230,14 +231,12 @@ fn test_sourcemap_points_to_original_lines() {
     let source = r"---
 const x = 1;
 ---
-<div>hello</div>";
+<div>{x}</div>";
     let result = compile_astro_with_sourcemap(source);
 
     let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map)
         .expect("should parse as valid sourcemap");
 
-    // Find a token that maps to line 3 (0-indexed) in the original source,
-    // which is the `<div>hello</div>` line
     let tokens: Vec<_> = sm.get_tokens().collect();
     let has_template_mapping = tokens.iter().any(|t| t.get_src_line() == 3);
     assert!(
@@ -371,21 +370,12 @@ console.log(
 }
 
 #[test]
-fn test_sourcemap_no_frontmatter() {
+fn test_sourcemap_static_html() {
     let source = "<div><span>Just HTML</span></div>";
     let result = compile_astro_with_sourcemap(source);
-
-    assert!(!result.map.is_empty(), "sourcemap should be non-empty");
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map)
-        .expect("should parse as valid sourcemap");
-
-    let tokens: Vec<_> = sm.get_tokens().collect();
-    // All tokens should map to line 0 since the source is a single line
-    let has_line_0 = tokens.iter().any(|t| t.get_src_line() == 0);
-    assert!(
-        has_line_0,
-        "sourcemap should have tokens mapping to line 0. Tokens: {tokens:?}"
-    );
+    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
+    assert_eq!(sm.get_source_content(0).map(AsRef::as_ref), Some(source));
+    assert!(sm.get_tokens().next().is_none());
 }
 
 // --- Stress tests: validate actual mapping correctness ---
@@ -524,14 +514,12 @@ fn test_sourcemap_expression_maps_back_to_template_line() {
 }
 
 #[test]
-fn test_sourcemap_multiline_template_each_line_mapped() {
-    let source = "---\nconst a = 1;\n---\n<h1>first</h1>\n<h2>second</h2>\n<h3>third</h3>";
+fn test_sourcemap_multiline_template_expressions() {
+    let source = "---\nconst a = 1;\n---\n<h1>{a}</h1>\n<h2>{a + 1}</h2>\n<h3>{a + 2}</h3>";
     let result = compile_astro_with_sourcemap(source);
     let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
     let tokens: Vec<_> = sm.get_tokens().collect();
 
-    // Lines 3, 4, 5 in the original each have an element.
-    // We should have at least one mapping for each.
     for expected_line in [3u32, 4, 5] {
         let found = tokens.iter().any(|t| t.get_src_line() == expected_line);
         assert!(
@@ -762,142 +750,27 @@ fn assert_tokens_in_bounds(source: &str, result: &TransformResult) {
 }
 
 // ---------------------------------------------------------------
-// Tests for the closing-tag mapping fix
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_closing_tags_have_mappings() {
-    // Every closing tag (</h1>, </p>, </ul>, </li>, </div>) should have
-    // a dedicated mapping pointing to its source position.
-    let source = r"---
-const x = 1;
----
-<div>
-<h1>Title</h1>
-<p>Paragraph</p>
-<ul>
-<li>item</li>
-</ul>
-</div>";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // Frontmatter line 1
-    assert!(
-        has_src_line(&tokens, 1),
-        "frontmatter line 1 should be mapped"
-    );
-    // Template line 3 (<div>)
-    assert!(
-        has_src_line(&tokens, 3),
-        "template line 3 <div> should be mapped"
-    );
-    // Expression line 4 (ternary with JSX)
-    assert!(
-        has_src_line(&tokens, 4),
-        "ternary expression on line 4 should be mapped"
-    );
-    // Closing </div> on line 5
-    assert!(
-        has_src_line(&tokens, 5),
-        "closing </div> on line 5 should be mapped"
-    );
-}
-
-#[test]
-fn test_sourcemap_conditional_closing_tags() {
-    // Both branches of a ternary produce closing tags that should be mapped.
-    let source = r"---
-const x = true;
----
-{x ? <p>yes</p> : <p>no</p>}";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-
-    // Source line 3: `{x ? <p>yes</p> : <p>no</p>}`
-    // </p> appears at col 12 and col 24
-    let close_tags: Vec<_> = sm
-        .get_tokens()
-        .filter(|t| {
-            let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 4);
-            src == "</p>"
-        })
-        .collect();
-    assert!(
-        close_tags.len() >= 2,
-        "should map both </p> closing tags in ternary, found {}",
-        close_tags.len()
-    );
-}
-
-// ---------------------------------------------------------------
-// Complex file: deeply nested HTML elements
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_deeply_nested_html() {
-    let source = r"<div>
-<section>
-<article>
-  <header>
-    <h2>Title</h2>
-  </header>
-  <p>Content</p>
-</article>
-</section>
-</div>";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let tokens: Vec<_> = sm.get_tokens().collect();
-
-    // Every source line should have at least one mapping (they all contain
-    // either an opening or closing tag).
-    for line in 0..10u32 {
-        let found = tokens.iter().any(|t| t.get_src_line() == line);
-        assert!(
-            found,
-            "deeply nested: no mapping for source line {line}. Tokens: {:?}",
-            tokens
-                .iter()
-                .map(|t| (
-                    t.get_dst_line(),
-                    t.get_dst_col(),
-                    t.get_src_line(),
-                    t.get_src_col()
-                ))
-                .collect::<Vec<_>>()
-        );
-    }
-
-    // Specifically check some closing tags
-    // </h2> is on line 4
-    let has_close_h2 = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 5);
-        src.starts_with("</h2>")
-    });
-    assert!(has_close_h2, "should map </h2>");
-
-    // </article> is on line 7
-    let has_close_article = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 10);
-        src.starts_with("</article>")
-    });
-    assert!(has_close_article, "should map </article>");
-
-    // </section> is on line 8
-    let has_close_section = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 10);
-        src.starts_with("</section>")
-    });
-    assert!(has_close_section, "should map </section>");
-}
-
-// ---------------------------------------------------------------
 // Complex file: attributes with expressions
 // ---------------------------------------------------------------
+
+#[test]
+fn test_sourcemap_template_literal_interpolations() {
+    let source = "<p class={outer`a ${  format(inner`b ${value()}`)} tail`} />";
+    let result = compile_astro_with_sourcemap(source);
+    let tokens = token_tuples(&result.map);
+
+    for name in ["outer", "inner", "value", " tail"] {
+        let column = source.find(name).unwrap() as u32;
+        assert!(
+            tokens.iter().any(|&(line, col, src_line, src_col)| {
+                src_line == 0
+                    && src_col == column
+                    && gen_text_at(&result.code, line, col, name.len()) == name
+            }),
+            "missing mapping for {name}"
+        );
+    }
+}
 
 #[test]
 fn test_sourcemap_attributes_with_expressions() {
@@ -920,36 +793,6 @@ const id = 42;
         has_src_line(&tokens, 4),
         "should map <div> with attrs on line 4"
     );
-    assert!(has_src_line(&tokens, 5), "should map <p> on line 5");
-    assert!(has_src_line(&tokens, 6), "should map </div> on line 6");
-}
-
-// ---------------------------------------------------------------
-// Complex file: HTML comments
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_html_comments() {
-    let source = r"<div>
-<!-- This is a comment -->
-<p>After comment</p>
-</div>";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // The comment on line 1 should be mapped
-    assert!(
-        has_src_line(&tokens, 1),
-        "HTML comment on line 1 should be mapped"
-    );
-    // <p> on line 2
-    assert!(
-        has_src_line(&tokens, 2),
-        "element after comment should be mapped"
-    );
-    // </div> on line 3
-    assert!(has_src_line(&tokens, 3), "closing </div> should be mapped");
 }
 
 // ---------------------------------------------------------------
@@ -998,7 +841,6 @@ item.active
     let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
     let tokens: Vec<_> = sm.get_tokens().collect();
 
-    // Both <li> opening tags should be mapped (lines 6 and 7)
     assert!(
         tokens.iter().any(|t| t.get_src_line() == 6),
         "active <li> on line 6 should be mapped"
@@ -1007,26 +849,6 @@ item.active
         tokens.iter().any(|t| t.get_src_line() == 7),
         "inactive <li> on line 7 should be mapped"
     );
-
-    // Check that the closing </li> tags are mapped
-    let close_li_count = tokens
-        .iter()
-        .filter(|t| {
-            let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 5);
-            src.starts_with("</li>")
-        })
-        .count();
-    assert!(
-        close_li_count >= 2,
-        "should map both </li> tags, found {close_li_count}"
-    );
-
-    // </ul> on line 9
-    let has_close_ul = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 5);
-        src.starts_with("</ul>")
-    });
-    assert!(has_close_ul, "should map </ul> on line 9");
 
     // $$render should not map to any <li>
     for t in &tokens {
@@ -1051,8 +873,8 @@ fn test_sourcemap_component_with_children() {
 import Card from "./Card.astro";
 ---
 <Card title="Hello">
-<p>Card body content</p>
-<span>More info</span>
+<p>{body}</p>
+<span>{info}</span>
 </Card>"#;
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
@@ -1080,34 +902,22 @@ fn test_sourcemap_component_with_named_slots() {
 import Layout from "./Layout.astro";
 ---
 <Layout>
-<h1 slot="header">Page Title</h1>
-<p>Main content</p>
-<footer slot="footer">Copyright</footer>
+<h1 slot="header">{title}</h1>
+<p>{content}</p>
+<footer slot="footer">{copyright}</footer>
 </Layout>"#;
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // The header slot (line 4) gets a composed mapping because Phase-2
-    // emits AST-node tokens that look up to the `</h1>` Phase-1 token.
     assert!(
         has_src_line(&tokens, 4),
         "header slot on line 4 should be mapped"
     );
-    // Default slot content (line 5) is inside template-literal text that
-    // the supplement logic can carry forward.
     assert!(
         has_src_line(&tokens, 5),
         "default slot on line 5 should be mapped"
     );
-    // The closing </Layout> tag (line 7) should be mapped now that
-    // component closing elements emit Phase-1 tokens.
-    assert!(
-        has_src_line(&tokens, 7),
-        "</Layout> on line 7 should be mapped"
-    );
-
-    // Footer slot content on line 6 should also be mapped.
     assert!(
         has_src_line(&tokens, 6),
         "footer slot on line 6 should be mapped"
@@ -1130,52 +940,12 @@ const age = 30;
     assert_tokens_in_bounds(source, &result);
     let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
 
-    // Source line 5: `<p>{first} {last}, age {age}</p>`
-    //   <p> at col 0
-    //   {first} at col 3
-    //   {last} at col 11
-    //   {age} at col 23
-    //   </p> at col 28
-    let line5_tokens: Vec<_> = sm.get_tokens().filter(|t| t.get_src_line() == 5).collect();
-    assert!(
-        line5_tokens.len() >= 4,
-        "line 5 should have mappings for <p>, expressions, and </p>. Found {} tokens",
-        line5_tokens.len()
-    );
-
-    // Should have a closing </p> mapping
-    let has_close_p = line5_tokens.iter().any(|t| t.get_src_col() == 28);
-    assert!(
-        has_close_p,
-        "should map </p> at col 28. Tokens: {line5_tokens:?}"
-    );
-}
-
-// ---------------------------------------------------------------
-// Complex file: void elements (no closing tag)
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_void_elements_no_closing_mapping() {
-    // Void elements like <br>, <img>, <input> have no closing tag,
-    // so they should still compile and map correctly without errors.
-    let source = r#"<div>
-<img src="test.png" alt="test" />
-<br />
-<input type="text" />
-<p>after void elements</p>
-</div>"#;
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // All lines should be mapped
-    for line in 0..6u32 {
-        assert!(
-            has_src_line(&tokens, line),
-            "void elements test: line {line} should be mapped"
-        );
-    }
+    let columns: Vec<_> = sm
+        .get_tokens()
+        .filter(|t| t.get_src_line() == 5)
+        .map(|t| t.get_src_col())
+        .collect();
+    assert_eq!(columns, [4, 12, 24]);
 }
 
 // ---------------------------------------------------------------
@@ -1239,7 +1009,6 @@ const rawHtml = "<strong>bold</strong>";
         has_src_line(&tokens, 3),
         "set:html div on line 3 should be mapped"
     );
-    assert!(has_src_line(&tokens, 4), "<p> on line 4 should be mapped");
 }
 
 // ---------------------------------------------------------------
@@ -1265,19 +1034,10 @@ const title = "My Page";
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // Key source lines — note that <html> is the root element; its opening
-    // tag may share a generated line with the $$render`` boilerplate, but
-    // the supplement logic (with whitespace adjustment) should still produce
-    // a mapping.
     assert!(has_src_line(&tokens, 1), "frontmatter should be mapped");
-    // <html> on source line 3
-    assert!(
-        has_src_line(&tokens, 3),
-        "source line 3 (<html>) should be mapped"
-    );
+    assert!(has_src_line(&tokens, 4), "head helper should be mapped");
     assert!(has_src_line(&tokens, 5), "<title> should be mapped");
     assert!(has_src_line(&tokens, 9), "<h1> should be mapped");
-    assert!(has_src_line(&tokens, 10), "<p> should be mapped");
 }
 
 // ---------------------------------------------------------------
@@ -1333,39 +1093,12 @@ const published = true;
     }
 
     // --- Template lines mapped ---
-    // Key template lines: <title> (11), <Header> (15), <h1> (18),
-    // <p> author (19), published && (20), <p> content (22),
-    // map expr (24), <Footer> (29).
-    // NOTE: <html> (line 9) shares a generated line with $$render boilerplate;
-    // it should now be mapped thanks to the whitespace-aware supplement.
-    for line in [9, 11, 15, 18, 19, 20, 22, 24, 29] {
+    for line in [10, 11, 15, 18, 19, 20, 24, 29] {
         assert!(
             has_src_line(&tuples, line as u32),
             "realistic: template line {line} should be mapped"
         );
     }
-
-    // --- Closing tags should be mapped ---
-    // </ul> on line 25
-    let has_close_ul = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 5);
-        src.starts_with("</ul>")
-    });
-    assert!(has_close_ul, "realistic: </ul> should be mapped");
-
-    // </article> on line 27
-    let has_close_article = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 10);
-        src.starts_with("</article>")
-    });
-    assert!(has_close_article, "realistic: </article> should be mapped");
-
-    // </html> on line 31
-    let has_close_html = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 7);
-        src.starts_with("</html>")
-    });
-    assert!(has_close_html, "realistic: </html> should be mapped");
 
     // --- $$render should never map to an element tag ---
     for t in &tokens {
@@ -1414,33 +1147,7 @@ import C from "./C.astro";
     // Each component should be mapped
     assert!(has_src_line(&tokens, 6), "<A /> on line 6 should be mapped");
     assert!(has_src_line(&tokens, 7), "<B> on line 7 should be mapped");
-    assert!(
-        has_src_line(&tokens, 8),
-        "<p> inside B on line 8 should be mapped"
-    );
     assert!(has_src_line(&tokens, 10), "<C> on line 10 should be mapped");
-    // Slot children are wrapped in $$render`...` by the codegen.
-    // The whitespace-aware supplement should carry their Phase 1
-    // tokens through even when oxc_codegen adds a leading tab.
-    // The closing </B> (line 9) and </C> (line 13) tags should now be
-    // mapped thanks to the component closing-element Phase-1 token.
-    assert!(has_src_line(&tokens, 9), "</B> on line 9 should be mapped");
-    assert!(
-        has_src_line(&tokens, 13),
-        "</C> on line 13 should be mapped"
-    );
-
-    // Slot children on lines 11-12 (`<span slot="icon">★</span>`
-    // and `<p>Default slot</p>`) should get fine-grained mappings via
-    // text-search supplementation for anchorless quasi-text lines.
-    assert!(
-        has_src_line(&tokens, 11),
-        "slot child on line 11 should be mapped"
-    );
-    assert!(
-        has_src_line(&tokens, 12),
-        "slot child on line 12 should be mapped"
-    );
 }
 
 // ---------------------------------------------------------------
@@ -1480,27 +1187,9 @@ const title = "Numbers";
     // Template lines
     assert!(has_src_line(&tokens, 9), "<h1> on line 9 should be mapped");
     assert!(
-        has_src_line(&tokens, 10),
-        "<table> on line 10 should be mapped"
-    );
-    assert!(
         has_src_line(&tokens, 13),
         "map expression on line 13 should be mapped"
     );
-
-    // Check closing tags
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let has_close_table = sm.get_tokens().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 8);
-        src.starts_with("</table>")
-    });
-    assert!(has_close_table, "should map </table>");
-
-    let has_close_tbody = sm.get_tokens().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 8);
-        src.starts_with("</tbody>")
-    });
-    assert!(has_close_tbody, "should map </tbody>");
 }
 
 // ---------------------------------------------------------------
@@ -1526,39 +1215,6 @@ const items = ["x", "y"];
 }
 
 // ---------------------------------------------------------------
-// Complex file: self-closing elements mixed with regular
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_mixed_self_closing_and_regular() {
-    let source = r#"<div>
-<img src="photo.jpg" alt="A photo" />
-<p>Caption below the image</p>
-<hr />
-<blockquote>
-<p>A wise quote</p>
-</blockquote>
-</div>"#;
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let tokens: Vec<_> = sm.get_tokens().collect();
-
-    // Closing tags
-    let has_close_blockquote = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 13);
-        src.starts_with("</blockquote>")
-    });
-    assert!(has_close_blockquote, "should map </blockquote>");
-
-    let has_close_p = tokens.iter().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 4);
-        src == "</p>"
-    });
-    assert!(has_close_p, "should map </p> inside blockquote");
-}
-
-// ---------------------------------------------------------------
 // Complex file: slot element
 // ---------------------------------------------------------------
 
@@ -1572,13 +1228,8 @@ fn test_sourcemap_slot_element() {
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // <div> line 0
-    assert!(has_src_line(&tokens, 0), "<div> should be mapped");
-    // slot lines
-    assert!(
-        has_src_line(&tokens, 1) || has_src_line(&tokens, 2),
-        "at least one slot line should be mapped"
-    );
+    assert!(has_src_line(&tokens, 1));
+    assert!(has_src_line(&tokens, 2));
 }
 
 // ---------------------------------------------------------------
@@ -1601,14 +1252,6 @@ const data = [1, 2, 3, 4, 5];
         has_src_line(&tokens, 4),
         "chained filter/map on line 4 should be mapped"
     );
-
-    // </ul> on line 5
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let has_close_ul = sm.get_tokens().any(|t| {
-        let src = src_text_at(source, t.get_src_line(), t.get_src_col(), 5);
-        src.starts_with("</ul>")
-    });
-    assert!(has_close_ul, "should map </ul>");
 }
 
 // ---------------------------------------------------------------
@@ -1641,63 +1284,33 @@ return <li>{doubled}</li>;
 // ---------------------------------------------------------------
 
 #[test]
-fn test_sourcemap_hoisted_script_root_no_false_mapping() {
-    // A hoisted <script> at root level now emits $$renderScript(...),
-    // so source line 3 should map to $$renderScript, NOT to the next
-    // element (<h1>).
+fn test_sourcemap_hoisted_script_root() {
     let source = r#"---
 const name = "World";
 ---
 <script>console.log("hello")</script>
 <h1>{name}</h1>"#;
-    // Source layout (0-indexed):
-    //   line 0: ---
-    //   line 1: const name = "World";
-    //   line 2: ---
-    //   line 3: <script>console.log("hello")</script>
-    //   line 4: <h1>{name}</h1>
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let tokens: Vec<_> = sm.get_tokens().collect();
-
-    // The generated code should now contain $$renderScript for the root-level script
-    assert!(
-        result.code.contains("$$renderScript"),
-        "root-level hoisted script should produce $$renderScript. Got:\n{}",
-        result.code
-    );
-
-    // There should be NO token that maps source line 3 (the <script> line)
-    // to generated text that starts with "<h1".
-    let gen_lines: Vec<&str> = result.code.lines().collect();
-    let false_mapping = tokens.iter().any(|t| {
-        if t.get_src_line() == 3 && t.get_src_col() == 0 {
-            // Check if the generated text at this token starts with "<h1"
-            if let Some(line) = gen_lines.get(t.get_dst_line() as usize) {
-                let col = t.get_dst_col() as usize;
-                if col < line.len() {
-                    return line[col..].starts_with("<h1");
-                }
-            }
-        }
-        false
-    });
-    assert!(
-        !false_mapping,
-        "hoisted root script should NOT map source <script> to generated <h1>. Tokens: {tokens:?}"
-    );
-
-    // The <h1> on source line 4 should still be correctly mapped.
-    let has_h1 = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 4 && t.get_src_col() == 0);
-    assert!(has_h1, "should still have mapping for <h1> on line 4");
+    let tokens = token_tuples(&result.map);
+    assert!(tokens.iter().any(
+        |&(line, col, src_line, src_col)| (src_line, src_col) == (3, 1)
+            && gen_text_at(&result.code, line, col, 14) == "$$renderScript"
+    ));
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (4, 5)));
 }
 
 // ---------------------------------------------------------------
 // Tests for HTML element spread attribute mapping (Fix 1)
 // ---------------------------------------------------------------
+
+#[test]
+fn test_sourcemap_names_exclude_comments() {
+    let result =
+        compile_astro_with_sourcemap("<NS /* comment */ . Comp /><div {a /* comment */ + b} />");
+    let map = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
+    assert!(!map.get_names().any(|name| name.contains("comment")));
+}
 
 #[test]
 fn test_sourcemap_html_spread_attribute() {
@@ -1706,21 +1319,22 @@ fn test_sourcemap_html_spread_attribute() {
     let source = r#"---
 const attrs = { id: "main", role: "banner" };
 ---
-<div {...attrs}>content</div>"#;
+<div {... /* comment */ attrs}>content</div>"#;
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
+    let map = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
+    assert!(!map.get_names().any(|name| name.contains("comment")));
 
     // Source layout (0-indexed lines):
     //   0: ---
     //   1: const attrs = { id: "main", role: "banner" };
     //   2: ---
-    //   3: <div {...attrs}>content</div>
+    //   3: <div {... /* comment */ attrs}>content</div>
 
     // The spread attribute on line 3 should be mapped
     assert!(
-        has_src_line(&tokens, 3),
-        "spread attribute on HTML element on line 3 should be mapped. Tokens: {tokens:?}"
+        map.get_tokens().any(|t| t.get_src_line() == 3),
+        "spread attribute on HTML element on line 3 should be mapped"
     );
 
     // The generated code should contain $$spreadAttributes
@@ -1734,6 +1348,21 @@ const attrs = { id: "main", role: "banner" };
 // ---------------------------------------------------------------
 // Column-level sourcemap accuracy tests
 // ---------------------------------------------------------------
+
+#[test]
+fn test_sourcemap_metadata_import_attributes() {
+    let result = compile_astro_with_sourcemap(
+        "---\nimport x from './x.json' with { type: 'json' };\nimport y from './y.js';\n---\n<p>{x}{y}</p>",
+    );
+    let metadata = result
+        .code
+        .lines()
+        .position(|line| line.starts_with("import * as $$module"))
+        .unwrap();
+    let tokens = token_tuples(&result.map);
+    assert!(has_src_line(&tokens, 1));
+    assert!(!tokens.iter().any(|t| t.0 == metadata as u32));
+}
 
 #[test]
 fn test_sourcemap_frontmatter_const_column() {
@@ -1800,6 +1429,12 @@ fn test_sourcemap_indented_frontmatter_column() {
 }
 
 #[test]
+fn test_sourcemap_template_on_frontmatter_line() {
+    let source = "---const x = 1;---<p class={x}/>";
+    assert_tokens_in_bounds(source, &compile_astro_with_sourcemap(source));
+}
+
+#[test]
 fn test_sourcemap_multiline_frontmatter_columns() {
     // Multiple frontmatter variables each at different columns
     let source = "---\nconst a = 1;\nconst b = 2;\n---\n<p>{a} {b}</p>";
@@ -1824,40 +1459,12 @@ fn test_sourcemap_multiline_frontmatter_columns() {
 
 #[test]
 fn test_sourcemap_template_column_after_expression() {
-    // After an expression like `{x}`, the next HTML text should map to the
-    // correct column in the original source.
-    let source = "<p>{x} text</p>";
+    let source = "<p>{x} text {y}</p>";
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // All tokens should be on source line 0
-    for t in &tokens {
-        assert_eq!(t.2, 0, "all tokens should map to line 0. Token: {t:?}");
-    }
-}
-
-#[test]
-fn test_sourcemap_column_accuracy_on_closing_tag() {
-    // `</div>` on a separate line should map to the correct column (0)
-    let source = "<div>\n  <p>hi</p>\n</div>";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // Source line 2: `</div>` starts at column 0
-    let line2_tokens: Vec<_> = tokens.iter().filter(|t| t.2 == 2).collect();
-    assert!(
-        !line2_tokens.is_empty(),
-        "should have tokens mapping to the closing </div> line. Tokens: {tokens:?}"
-    );
-
-    // The mapping should point to column 0 (start of `</div>`)
-    let has_col0 = line2_tokens.iter().any(|t| t.3 == 0);
-    assert!(
-        has_col0,
-        "closing </div> should map to column 0 on source line 2. Tokens: {line2_tokens:?}"
-    );
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (0, 13)));
 }
 
 #[test]
@@ -1868,70 +1475,12 @@ fn test_sourcemap_column_on_attribute_expression() {
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // Source line 3: `<a href={href}>Link</a>`
-    let line3_tokens: Vec<_> = tokens.iter().filter(|t| t.2 == 3).collect();
-    assert!(
-        !line3_tokens.is_empty(),
-        "should have tokens on the template line with attribute expression"
-    );
-
-    // Verify a mapping exists near column 0 for the `<a` tag
-    let has_tag_start = line3_tokens.iter().any(|t| t.3 <= 2);
-    assert!(
-        has_tag_start,
-        "should have a mapping near column 0 for the <a tag. Tokens: {line3_tokens:?}"
-    );
-}
-
-// ---------------------------------------------------------------
-// Tests for static/boolean HTML attribute mapping (Fix 2)
-// ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_static_html_attribute() {
-    // Static string attributes on HTML elements should have sourcemap mappings.
-    let source = r#"<input type="text" placeholder="Enter name" />"#;
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // Source layout (0-indexed lines):
-    //   0: <input type="text" placeholder="Enter name" />
-
-    // The element with static attributes on line 0 should be mapped.
-    // With per-attribute mapping, we expect multiple tokens on line 0.
-    let line0_tokens: Vec<_> = tokens.iter().filter(|t| t.2 == 0).collect();
-    assert!(
-        line0_tokens.len() >= 3,
-        "should have at least 3 tokens for opening tag + 2 static attributes on line 0, got {}. Tokens: {tokens:?}",
-        line0_tokens.len()
-    );
-}
-
-#[test]
-fn test_sourcemap_boolean_html_attribute() {
-    // Boolean attributes on HTML elements should have sourcemap mappings.
-    let source = r"<input disabled readonly />";
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // Source layout (0-indexed lines):
-    //   0: <input disabled readonly />
-
-    // With per-attribute mapping, we expect tokens for the opening tag
-    // plus each boolean attribute.
-    let line0_tokens: Vec<_> = tokens.iter().filter(|t| t.2 == 0).collect();
-    assert!(
-        line0_tokens.len() >= 3,
-        "should have at least 3 tokens for opening tag + 2 boolean attributes on line 0, got {}. Tokens: {tokens:?}",
-        line0_tokens.len()
-    );
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (3, 3)));
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (3, 9)));
 }
 
 #[test]
 fn test_sourcemap_mixed_static_dynamic_attributes() {
-    // Elements with a mix of static and dynamic attributes should map all of them.
     let source = r#"---
 const cls = "active";
 ---
@@ -1940,19 +1489,8 @@ const cls = "active";
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
 
-    // Source layout (0-indexed lines):
-    //   0: ---
-    //   1: const cls = "active";
-    //   2: ---
-    //   3: <div id="main" class={cls} hidden>content</div>
-
-    // Should have tokens for: opening tag, id (static), class (dynamic), hidden (boolean)
-    let line3_tokens: Vec<_> = tokens.iter().filter(|t| t.2 == 3).collect();
-    assert!(
-        line3_tokens.len() >= 4,
-        "should have at least 4 tokens for opening tag + 3 attributes on line 3, got {}. Tokens: {tokens:?}",
-        line3_tokens.len()
-    );
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (3, 15)));
+    assert!(tokens.iter().any(|t| (t.2, t.3) == (3, 22)));
 }
 
 // ---------------------------------------------------------------
@@ -2029,6 +1567,39 @@ return <li>other</li>;
 // ---------------------------------------------------------------
 
 #[test]
+fn test_sourcemap_generated_helpers() {
+    let source = r#"---
+import Card from './Card';
+---
+<Card client:only="react" title={title} set:html={html} />
+<p />
+<Layout title={title}>
+  {flag ? <One slot="a"/> : <Two slot="b"/>}
+  {items.map(i => <p slot={i.name}>{i.value}</p>)}
+</Layout>
+<style define:vars={colors}>p { color: var(--color) }</style>"#;
+    let result = compile_astro_with_sourcemap(source);
+    let tokens = token_tuples(&result.map);
+    for (helper, origin) in [
+        ("$$metadata.resolvePath", "client:only"),
+        (r#""client:component-path""#, "only"),
+        (r#""default":"#, "set:html"),
+        (r#""b":"#, "<Two"),
+        ("$$addAttribute($$definedVars", "p />"),
+        ("function $$collectSlots", "{items.map"),
+        ("$$defineStyleVars", "define:vars"),
+    ] {
+        assert!(
+            tokens.iter().any(|&(line, col, src_line, src_col)| {
+                gen_text_at(&result.code, line, col, helper.len()) == helper
+                    && src_text_at(source, src_line, src_col, origin.len()) == origin
+            }),
+            "missing mapping for {helper}"
+        );
+    }
+}
+
+#[test]
 fn test_sourcemap_dynamic_slot_expression() {
     // Dynamic slot expressions (slot={expr}) on component children
     // should have sourcemap mappings.
@@ -2061,8 +1632,6 @@ const slotName = "header";
 
 #[test]
 fn test_sourcemap_hoisted_script_nested_maps_to_render_script() {
-    // Case 2: A hoisted <script> nested inside an element (element_depth > 0)
-    // produces $$renderScript(...) output and should be mapped.
     let source = r#"<main>
 <script>console.log("hello")</script>
 <p>Content</p>
@@ -2077,12 +1646,10 @@ fn test_sourcemap_hoisted_script_nested_maps_to_render_script() {
     let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
     let tokens: Vec<_> = sm.get_tokens().collect();
 
-    // Source line 1, col 0 = "<script>" — should map to generated code
-    // containing "$$renderScript".
     let gen_lines: Vec<&str> = result.code.lines().collect();
     let maps_to_render_script = tokens.iter().any(|t| {
         if t.get_src_line() == 1
-            && t.get_src_col() == 0
+            && t.get_src_col() == 1
             && let Some(line) = gen_lines.get(t.get_dst_line() as usize)
         {
             return line.contains("$$renderScript");
@@ -2119,80 +1686,11 @@ fn test_sourcemap_script_in_conditional_expression() {
         "script in conditional should produce $$renderScript"
     );
 
-    // The <main> opening tag should be mapped.
-    let has_main = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 0 && t.get_src_col() == 0);
-    assert!(has_main, "should have mapping for <main> at 0:0");
-}
-
-#[test]
-fn test_sourcemap_inline_script_has_mappings() {
-    // Case 4: An inline <script is:inline> should preserve its content
-    // literally and its sourcemap mappings should survive composition,
-    // even though oxc_codegen escapes </script> as <\/script>.
-    let source = r#"<main>
-<script is:inline>console.log("inline")</script>
-<p>After inline</p>
-</main>"#;
-    // Source layout (no indentation in raw string):
-    //   line 0: <main>
-    //   line 1: <script is:inline>console.log("inline")</script>
-    //           col 0 = <script
-    //           col 18 = console.log("inline")
-    //           col 39 = </script>
-    //   line 2: <p>After inline</p>
-    //   line 3: </main>
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let sm = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
-    let tokens: Vec<_> = sm.get_tokens().collect();
-
-    // The generated code should contain the inline script content literally.
     assert!(
-        result.code.contains("console.log("),
-        "inline script content should appear in generated code"
+        tokens
+            .iter()
+            .any(|t| t.get_src_line() == 0 && t.get_src_col() == 16)
     );
-
-    // There should be at least one mapping for source line 1 (the script line).
-    assert!(
-        tokens.iter().any(|t| t.get_src_line() == 1),
-        "inline script line should have at least one sourcemap token. All tokens: {tokens:?}"
-    );
-
-    // Specifically, the <script opening tag at col 0 should be mapped.
-    let has_script_open = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 1 && t.get_src_col() == 0);
-    assert!(
-        has_script_open,
-        "should have mapping for <script is:inline> opening tag at 1:0. Tokens: {tokens:?}"
-    );
-
-    // The text content (console.log) starts at col 18 (end of opening tag)
-    // and should have its own precise mapping there.
-    let has_text_content = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 1 && t.get_src_col() == 18);
-    assert!(
-        has_text_content,
-        "should have mapping for inline script text content at 1:18. Tokens: {tokens:?}"
-    );
-
-    // The closing </script> tag at col 39 should be mapped.
-    let has_close_script = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 1 && t.get_src_col() == 39);
-    assert!(
-        has_close_script,
-        "should have mapping for </script> closing tag at 1:39. Tokens: {tokens:?}"
-    );
-
-    // Elements after the inline script should also be mapped.
-    let has_p = tokens
-        .iter()
-        .any(|t| t.get_src_line() == 2 && t.get_src_col() == 0);
-    assert!(has_p, "should have mapping for <p> on line 2");
 }
 
 #[test]
@@ -2257,8 +1755,6 @@ console.log(
 
 #[test]
 fn test_sourcemap_multiline_frontmatter_with_typescript() {
-    // Ensure TypeScript in multi-line frontmatter is stripped by Phase 2,
-    // and sourcemap still has per-line mappings.
     let source = r"---
 interface Props {
 title: string;
@@ -2326,49 +1822,6 @@ props.title
 // ---------------------------------------------------------------
 // Tests for slot sourcemap emissions (slots.rs)
 // ---------------------------------------------------------------
-
-#[test]
-fn test_sourcemap_named_slots_have_mappings() {
-    // Named slots printed via print_component_slots should produce
-    // sourcemap tokens that map back to the slotted element lines.
-    let source = r#"---
-import Card from './Card.astro';
----
-<Card>
-<h2 slot="title">My Title</h2>
-<p>Default content</p>
-</Card>"#;
-    let result = compile_astro_with_sourcemap(source);
-    assert_tokens_in_bounds(source, &result);
-    let tokens = token_tuples(&result.map);
-
-    // Source layout (0-indexed lines):
-    //   0: ---
-    //   1: import Card from './Card.astro';
-    //   2: ---
-    //   3: <Card>
-    //   4: <h2 slot="title">My Title</h2>
-    //   5: <p>Default content</p>
-    //   6: </Card>
-
-    // <Card> opening (line 3) should be mapped
-    assert!(
-        has_src_line(&tokens, 3),
-        "<Card> on line 3 should be mapped. Tokens: {tokens:?}"
-    );
-
-    // The slotted element on line 4 should be mapped
-    assert!(
-        has_src_line(&tokens, 4),
-        "slotted <h2> on line 4 should be mapped. Tokens: {tokens:?}"
-    );
-
-    // Default content on line 5 should be mapped
-    assert!(
-        has_src_line(&tokens, 5),
-        "default slot <p> on line 5 should be mapped. Tokens: {tokens:?}"
-    );
-}
 
 #[test]
 fn test_sourcemap_conditional_slot_branch() {
@@ -2446,41 +1899,14 @@ return <li>{doubled}</li>;
     );
 }
 
-// ---------------------------------------------------------------
-// Tests for slot element closing tag mapping
-// ---------------------------------------------------------------
-
 #[test]
-fn test_sourcemap_slot_element_closing_tag() {
-    // The closing </slot> tag should get a sourcemap mapping, similar
-    // to regular HTML element closing tags.
-    let source = r"<div>
-<slot>
-<p>fallback</p>
-</slot>
-</div>";
+fn test_sourcemap_slot_fallback() {
+    let source = "<div>\n<slot>\n<p>{fallback}</p>\n</slot>\n</div>";
     let result = compile_astro_with_sourcemap(source);
     assert_tokens_in_bounds(source, &result);
     let tokens = token_tuples(&result.map);
-
-    // Source layout (0-indexed lines):
-    //   0: <div>
-    //   1: <slot>
-    //   2: <p>fallback</p>
-    //   3: </slot>
-    //   4: </div>
-
-    // <slot> opening (line 1) should be mapped
-    assert!(
-        has_src_line(&tokens, 1),
-        "<slot> on line 1 should be mapped. Tokens: {tokens:?}"
-    );
-
-    // </slot> closing (line 3) should be mapped
-    assert!(
-        has_src_line(&tokens, 3),
-        "</slot> on line 3 should be mapped. Tokens: {tokens:?}"
-    );
+    assert!(has_src_line(&tokens, 1));
+    assert!(has_src_line(&tokens, 2));
 }
 
 // ---------------------------------------------------------------

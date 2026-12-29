@@ -6,17 +6,19 @@
 //! attributes, and element classification helpers (`is_void_element`,
 //! `is_head_element`).
 
-use super::escape::{escape_double_quotes, escape_html_attribute, escape_template_literal};
+use super::AstroCodegen;
+use super::escape::{escape_html_attribute, escape_template_literal};
 use super::runtime;
 use super::whitespace::{has_is_raw_attr, is_raw_element_name};
-use super::{AstroCodegen, expr_to_string};
 use crate::css_scoping;
 use crate::options::ScopedStyleStrategy;
 use crate::scanner::{
     get_jsx_attribute_name, is_equal_jsx_attribute_name, jsx_attribute_value_is_empty,
 };
+use oxc_allocator::{CloneIn, TakeIn};
 use oxc_ast::ast::*;
-use oxc_span::GetSpan;
+use oxc_span::{GetSpan, SPAN, Span};
+use oxc_syntax::operator::BinaryOperator;
 
 /// Scope identifier for an element — either a CSS class or a data attribute,
 /// depending on the `scopedStyleStrategy`.
@@ -138,16 +140,6 @@ pub(super) fn source_location_for_element(
 }
 
 impl<'a> AstroCodegen<'a> {
-    pub(super) fn add_transition_source_mapping(
-        &mut self,
-        transition_name: Option<oxc_span::Span>,
-        transition_animate: Option<oxc_span::Span>,
-    ) {
-        if let Some(span) = transition_name.or(transition_animate) {
-            self.add_source_mapping_for_span(span);
-        }
-    }
-
     pub(super) fn scope_id_for(&self, name: &str) -> Option<ScopeId> {
         if self.has_scoped_styles && css_scoping::should_scope_element(name) {
             let hash = &self.source_hash;
@@ -184,8 +176,7 @@ impl<'a> AstroCodegen<'a> {
     }
 
     /// Print an HTML (non-component) element.
-    pub(super) fn print_html_element(&mut self, el: &JSXElement<'a>, name: &str) {
-        self.add_source_mapping_for_span(el.opening_element.span);
+    pub(super) fn print_html_element(&mut self, el: &mut JSXElement<'a>, name: &str) {
         // Handle <slot> element specially — it's a slot placeholder, not an HTML element.
         // Unless it has `is:inline`, in which case render as raw HTML.
         if name == "slot" && !Self::has_is_inline_attribute(&el.opening_element.attributes) {
@@ -219,9 +210,6 @@ impl<'a> AstroCodegen<'a> {
         // Insert $$maybeRenderHead before the first body HTML element
         self.maybe_insert_render_head(name);
 
-        // Extract set:html and set:text directives
-        let set_directive = Self::extract_set_directive(&el.opening_element.attributes);
-
         // Determine if this element should receive a scope identifier
         let scope_id = self.scope_id_for(name);
 
@@ -233,7 +221,7 @@ impl<'a> AstroCodegen<'a> {
 
         // Attributes (excluding set:html and set:text), with scope injection
         self.print_html_attributes(
-            &el.opening_element.attributes,
+            &mut el.opening_element,
             scope_id.as_ref(),
             inject_define_vars,
         );
@@ -243,28 +231,24 @@ impl<'a> AstroCodegen<'a> {
 
         // Emit template depth tracking for HTML <template> elements
         if is_template {
-            self.print_parts(["${", runtime::TEMPLATE_ENTER, "(", runtime::RESULT, ")}"]);
+            self.interpolate(self.js.call_at(
+                el.opening_element.name.span(),
+                runtime::TEMPLATE_ENTER,
+                [self.js.id(runtime::RESULT)],
+            ));
         }
 
         if is_head {
-            self.print_jsx_children_compact(&el.children);
-            self.print_parts(["${", runtime::RENDER_HEAD, "(", runtime::RESULT, ")}"]);
+            self.print_jsx_children_compact(&mut el.children);
+            self.interpolate(self.js.call_at(
+                el.opening_element.name.span(),
+                runtime::RENDER_HEAD,
+                [self.js.id(runtime::RESULT)],
+            ));
             // Mark that head rendering is done — prevents $$maybeRenderHead from being inserted later.
             self.render_head_inserted = true;
-        } else if let Some((directive_type, value, needs_unescape, is_raw_text, set_span)) =
-            set_directive
-        {
-            self.add_source_mapping_for_span(set_span);
-            if is_raw_text {
-                // Escape template-literal syntax so a literal `${...}` isn't evaluated at render time.
-                self.print(&escape_template_literal(&value));
-            } else if directive_type == "html" && needs_unescape {
-                // Only use $$unescapeHTML for non-literal expressions
-                self.print_parts(["${", runtime::UNESCAPE_HTML, "(", &value, ")}"]);
-            } else {
-                // For literals (string/template) or set:text expression, just interpolate
-                self.print_parts(["${", &value, "}"]);
-            }
+        } else if let Some(attr) = Self::set_directive(&el.opening_element.attributes) {
+            self.print_set_directive(attr, false);
         } else if name == "script"
             && el
                 .children
@@ -283,24 +267,21 @@ impl<'a> AstroCodegen<'a> {
                 .unwrap_or(content_start);
             if content_start < content_end {
                 let raw = &self.source_text[content_start..content_end];
-                self.add_source_mapping_for_span(oxc_span::Span::new(
-                    content_start as u32,
-                    content_end as u32,
-                ));
                 self.print(&escape_template_literal(raw));
             }
         } else {
-            self.print_jsx_children_compact(&el.children);
+            self.print_jsx_children_compact(&mut el.children);
         }
 
         if is_template {
-            self.print_parts(["${", runtime::TEMPLATE_EXIT, "(", runtime::RESULT, ")}"]);
+            self.interpolate(self.js.call_at(
+                el.opening_element.name.span(),
+                runtime::TEMPLATE_EXIT,
+                [self.js.id(runtime::RESULT)],
+            ));
         }
 
         if !is_void_element(name) {
-            if let Some(ref closing) = el.closing_element {
-                self.add_source_mapping_for_span(closing.span);
-            }
             self.print("</");
             self.print(name);
             self.print(">");
@@ -322,53 +303,41 @@ impl<'a> AstroCodegen<'a> {
     /// - `<slot />` → `$$renderSlot($$result, $$slots["default"])`
     /// - `<slot name="foo" />` → `$$renderSlot($$result, $$slots["foo"])`
     /// - `<slot><p>fallback</p></slot>` → `$$renderSlot($$result, $$slots["default"], $$render\`<p>fallback</p>\`)`
-    fn print_slot_element(&mut self, el: &JSXElement<'a>) {
-        let slot_name = Self::extract_slot_name(&el.opening_element.attributes);
-
-        self.print("${");
-        self.print(runtime::RENDER_SLOT);
-        self.print("(");
-        self.print(runtime::RESULT);
-        self.print(",$$slots[\"");
-        self.print(&slot_name);
-        self.print("\"]");
-
-        if !el.children.is_empty() {
-            self.print(",");
-            self.print(runtime::RENDER);
-            self.print("`");
-            self.print_jsx_children_compact(&el.children);
-            self.print("`");
-        }
-
-        if let Some(ref closing) = el.closing_element {
-            self.add_source_mapping_for_span(closing.span);
-        }
-        self.print(")}");
-    }
-
-    /// Extract the `name` attribute from a slot element, defaulting to `"default"`.
-    fn extract_slot_name(attrs: &[JSXAttributeItem<'a>]) -> String {
-        for attr in attrs {
+    fn print_slot_element(&mut self, el: &mut JSXElement<'a>) {
+        let js = self.js;
+        let mut key = js.string("default");
+        for attr in &el.opening_element.attributes {
             if let JSXAttributeItem::Attribute(attr) = attr
                 && is_equal_jsx_attribute_name(&attr.name, "name")
+                && attr.value.is_some()
             {
-                if let Some(JSXAttributeValue::StringLiteral(lit)) = &attr.value {
-                    return lit.value.to_string();
-                }
-                if let Some(JSXAttributeValue::ExpressionContainer(expr)) = &attr.value {
-                    let expr_str = expr
-                        .expression
-                        .as_expression()
-                        .map(expr_to_string)
-                        .unwrap_or_default();
-                    return format!("\" + {expr_str} + \"");
-                }
+                key = match &attr.value {
+                    Some(JSXAttributeValue::StringLiteral(lit)) => {
+                        self.component_string(lit.span, lit.value.as_str())
+                    }
+                    Some(JSXAttributeValue::ExpressionContainer(expr)) => {
+                        let name = self.jsx_value(&expr.expression);
+                        let name = js.0.expression_binary(
+                            SPAN,
+                            js.string(""),
+                            BinaryOperator::Addition,
+                            name,
+                        );
+                        js.0.expression_binary(SPAN, name, BinaryOperator::Addition, js.string(""))
+                    }
+                    _ => self.attr_value(attr),
+                };
+                break;
             }
         }
-        "default".to_string()
+        let slot =
+            js.0.member_expression_computed(SPAN, js.id("$$slots"), key, false);
+        let mut args = vec![js.id(runtime::RESULT), slot.into()];
+        if !el.children.is_empty() {
+            args.push(self.render(|s| s.print_jsx_children_compact(&mut el.children)));
+        }
+        self.interpolate(js.call_at(el.opening_element.name.span(), runtime::RENDER_SLOT, args));
     }
-
     /// Check if an element has the `is:inline` attribute.
     pub(super) fn has_is_inline_attribute(attrs: &[JSXAttributeItem<'a>]) -> bool {
         for attr in attrs {
@@ -381,57 +350,44 @@ impl<'a> AstroCodegen<'a> {
         false
     }
 
-    /// Extract `set:html`/`set:text` directive from HTML element attributes.
-    ///
-    /// Returns `(directive_type, value, needs_unescape, is_raw_text, span)`:
-    /// - `is_raw_text` is `true` for `set:text` with string literal (should be inlined without `${}`)
-    pub(super) fn extract_set_directive(
-        attrs: &[JSXAttributeItem<'a>],
-    ) -> Option<(&'static str, String, bool, bool, oxc_span::Span)> {
-        for attr in attrs {
-            if let JSXAttributeItem::Attribute(attr) = attr {
-                let is_html = is_equal_jsx_attribute_name(&attr.name, "set:html");
-                let is_text = is_equal_jsx_attribute_name(&attr.name, "set:text");
-                if is_html || is_text {
-                    let directive_type = if is_html { "html" } else { "text" };
-                    let (value, needs_unescape, is_raw_text) = match &attr.value {
-                        Some(JSXAttributeValue::StringLiteral(lit)) => {
-                            if is_text {
-                                // set:text with string literal: inline raw text without ${}
-                                (lit.value.as_str().to_string(), false, true)
-                            } else {
-                                // set:html with string literal: needs $$unescapeHTML like any
-                                // other value — the user is asking for raw HTML injection.
-                                (
-                                    format!("\"{}\"", escape_double_quotes(lit.value.as_str())),
-                                    true,
-                                    false,
-                                )
-                            }
-                        }
-                        Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                            let mut value_str = String::new();
-                            if let Some(e) = expr.expression.as_expression() {
-                                value_str = expr_to_string(e);
-                            }
-                            // set:html always needs $$unescapeHTML — its purpose is to inject
-                            // raw HTML, and $$render escapes by default.
-                            let needs_unescape = is_html;
-                            (value_str, needs_unescape, false)
-                        }
-                        _ => ("void 0".to_string(), false, false),
-                    };
-                    return Some((
-                        directive_type,
-                        value,
-                        needs_unescape,
-                        is_raw_text,
-                        attr.span,
-                    ));
-                }
+    pub(super) fn set_directive<'b>(
+        attrs: &'b [JSXAttributeItem<'a>],
+    ) -> Option<&'b JSXAttribute<'a>> {
+        attrs.iter().find_map(|attr| match attr {
+            JSXAttributeItem::Attribute(attr)
+                if is_equal_jsx_attribute_name(&attr.name, "set:html")
+                    || is_equal_jsx_attribute_name(&attr.name, "set:text") =>
+            {
+                Some(attr.as_ref())
             }
-        }
-        None
+            _ => None,
+        })
+    }
+
+    pub(super) fn print_set_directive(&mut self, attr: &JSXAttribute<'a>, component: bool) {
+        let html = is_equal_jsx_attribute_name(&attr.name, "set:html");
+        let value = match &attr.value {
+            Some(JSXAttributeValue::StringLiteral(lit)) if !html => {
+                self.print(&escape_template_literal(lit.value.as_str()));
+                return;
+            }
+            Some(JSXAttributeValue::StringLiteral(lit)) if component => self
+                .js
+                .string(&super::escape::decode_html_entities(lit.value.as_str())),
+            Some(
+                JSXAttributeValue::StringLiteral(_) | JSXAttributeValue::ExpressionContainer(_),
+            ) => self.attr_value(attr),
+            _ => {
+                self.interpolate(self.js.0.void_0(SPAN));
+                return;
+            }
+        };
+        self.interpolate(if html {
+            self.js
+                .call_at(attr.name.span(), runtime::UNESCAPE_HTML, [value])
+        } else {
+            value
+        });
     }
 
     /// Returns `true` if this element should receive `$$definedVars` style injection.
@@ -445,18 +401,20 @@ impl<'a> AstroCodegen<'a> {
     /// `scope_id` contains the scope identifier when the element should be scoped.
     pub(super) fn print_html_attributes(
         &mut self,
-        attrs: &[JSXAttributeItem<'a>],
+        opening: &mut JSXOpeningElement<'a>,
         scope_id: Option<&ScopeId>,
         inject_define_vars: bool,
     ) {
+        let attrs = &mut opening.attributes;
+        let js = self.js;
         let mut static_class: Option<&str> = None;
-        let mut class_list_expr: Option<&JSXExpressionContainer<'a>> = None;
+        let mut has_class_list = false;
 
         let mut transition_name = None;
         let mut transition_animate = None;
         let mut transition_persist = None;
 
-        for attr in attrs {
+        for attr in attrs.iter() {
             if let JSXAttributeItem::Attribute(attr) = attr {
                 let name = get_jsx_attribute_name(&attr.name);
                 if name == "class" {
@@ -464,76 +422,58 @@ impl<'a> AstroCodegen<'a> {
                         static_class = Some(lit.value.as_str());
                     }
                 } else if name == "class:list" {
-                    if let Some(JSXAttributeValue::ExpressionContainer(expr)) = &attr.value {
-                        class_list_expr = Some(expr);
-                    }
+                    has_class_list =
+                        matches!(attr.value, Some(JSXAttributeValue::ExpressionContainer(_)));
                 } else if name == "transition:name" {
-                    transition_name = Some(attr);
+                    transition_name = Some(attr.as_ref());
                 } else if name == "transition:animate" {
-                    transition_animate = Some(attr);
+                    transition_animate = Some(attr.as_ref());
                 } else if name == "transition:persist" {
                     transition_persist = Some(attr);
                 }
             }
         }
 
-        let has_merged_class = static_class.is_some() && class_list_expr.is_some();
+        let has_merged_class = static_class.is_some() && has_class_list;
 
         // Persist ID priority: explicit persist value, else transition:name value, else a generated hash.
         if let Some(persist_attr) = transition_persist {
             if !jsx_attribute_value_is_empty(persist_attr) {
-                self.print_html_attribute_with_name(persist_attr, "data-astro-transition-persist");
+                self.print_html_attribute_with_name(
+                    &mut persist_attr.clone_in(self.allocator),
+                    "data-astro-transition-persist",
+                );
             } else if let Some(name_attr) = transition_name {
-                self.print_html_attribute_with_name(name_attr, "data-astro-transition-persist");
+                self.print_html_attribute_with_name(
+                    &mut name_attr.clone_in(self.allocator),
+                    "data-astro-transition-persist",
+                );
             } else {
-                self.add_source_mapping_for_span(persist_attr.span);
                 let hash = self.generate_transition_hash();
-                self.print_parts([
-                    "${",
-                    runtime::ADD_ATTRIBUTE,
-                    "(",
-                    runtime::CREATE_TRANSITION_SCOPE,
-                    "(",
-                    runtime::RESULT,
-                    ", \"",
-                    &hash,
-                    "\"), \"data-astro-transition-persist\")}",
-                ]);
+
+                self.dynamic_attribute(
+                    persist_attr.name.span(),
+                    "data-astro-transition-persist",
+                    js.call_at(
+                        persist_attr.name.span(),
+                        runtime::CREATE_TRANSITION_SCOPE,
+                        [js.id(runtime::RESULT), js.string(&hash)],
+                    ),
+                );
             }
         }
 
-        if transition_name.is_some() || transition_animate.is_some() {
-            self.add_transition_source_mapping(
-                transition_name.map(|a| a.span),
-                transition_animate.map(|a| a.span),
-            );
-            let name_val = transition_name
-                .map_or_else(|| "\"\"".to_string(), |a| Self::get_attr_value_string(a));
-            let animate_val = transition_animate
-                .map_or_else(|| "\"\"".to_string(), |a| Self::get_attr_value_string(a));
-            let hash = self.generate_transition_hash();
-            self.print_parts([
-                "${",
-                runtime::ADD_ATTRIBUTE,
-                "(",
-                runtime::RENDER_TRANSITION,
-                "(",
-                runtime::RESULT,
-                ", \"",
-                &hash,
-                "\", ",
-                &animate_val,
-                ", ",
-                &name_val,
-                "), \"data-astro-transition-scope\")}",
-            ]);
+        if let Some(attr) = transition_name.or(transition_animate) {
+            let span = attr.name.span();
+            let value = self.transition(span, transition_name, transition_animate);
+            self.dynamic_attribute(span, "data-astro-transition-scope", value);
         }
 
         let mut scope_injected = false;
         let mut has_class_attr = false;
         let mut define_vars_style_injected = false;
 
-        for attr in attrs {
+        for attr in attrs.iter() {
             if let JSXAttributeItem::Attribute(attr) = attr
                 && (is_equal_jsx_attribute_name(&attr.name, "class")
                     || is_equal_jsx_attribute_name(&attr.name, "class:list"))
@@ -577,33 +517,31 @@ impl<'a> AstroCodegen<'a> {
                         continue;
                     }
                     if name == "style" && inject_define_vars {
-                        self.print_style_with_define_vars(attr);
+                        let value = self.define_vars_style_value(attr);
+                        self.dynamic_attribute(attr.name.span(), "style", value);
                         define_vars_style_injected = true;
-                        self.define_vars_injected = true;
                         continue;
                     }
                     if has_merged_class && name == "class:list" {
-                        if let (Some(static_val), Some(expr)) = (static_class, class_list_expr) {
-                            self.add_source_mapping_for_span(attr.span);
-                            self.print_parts(["${", runtime::ADD_ATTRIBUTE, "(["]);
-                            if let Some(sid) = scope_id {
-                                if sid.is_attribute_strategy() {
-                                    // For attribute strategy, don't merge into class
-                                    let escaped = escape_double_quotes(static_val);
-                                    self.print_parts(["\"", &escaped, "\""]);
-                                } else {
-                                    let escaped = escape_double_quotes(static_val);
-                                    let class_val = sid.class_value();
-                                    self.print_parts(["\"", &escaped, " ", &class_val, "\""]);
-                                    scope_injected = true;
-                                }
+                        if let (
+                            Some(static_val),
+                            Some(JSXAttributeValue::ExpressionContainer(expr)),
+                        ) = (static_class, &mut attr.value)
+                        {
+                            let class = if let Some(sid) = scope_id
+                                && !sid.is_attribute_strategy()
+                            {
+                                scope_injected = true;
+                                js.string(&format!("{static_val} {}", sid.class_value()))
                             } else {
-                                let escaped = escape_double_quotes(static_val);
-                                self.print_parts(["\"", &escaped, "\""]);
-                            }
-                            self.print(", ");
-                            self.print_jsx_expression(&expr.expression);
-                            self.print("], \"class:list\")}");
+                                js.string(static_val)
+                            };
+                            let value = self.take_jsx_value(&mut expr.expression);
+                            self.dynamic_attribute(
+                                attr.name.span(),
+                                "class:list",
+                                js.array([class, value]),
+                            );
                         }
                         continue;
                     }
@@ -635,36 +573,32 @@ impl<'a> AstroCodegen<'a> {
                     self.print_html_attribute(attr);
                 }
                 JSXAttributeItem::SpreadAttribute(spread) => {
-                    self.add_source_mapping_for_span(spread.span);
-                    if let Some(sid) = scope_id
+                    // Oxc stores the callee span as a name. Map only the opening brace.
+                    let span = Span::sized(spread.span.start, 1);
+                    let value = self.lower_expression(spread.argument.take_in(self.allocator), &[]);
+                    let spread = if let Some(sid) = scope_id
                         && !has_class_attr
                         && !scope_injected
+                        && !sid.is_attribute_strategy()
                     {
-                        self.print_parts(["${", runtime::SPREAD_ATTRIBUTES, "("]);
-                        self.print_expression(&spread.argument);
-                        // For the `attribute` strategy, the scope is applied as a
-                        // `data-astro-cid-*` boolean attribute by the fallback below,
-                        // so no class should be merged here. Only `class`/`where` need
-                        // to inject the scope class into the spread result.
-                        if sid.is_attribute_strategy() {
-                            self.print(")}");
-                        } else {
-                            let sc = sid.class_value();
-                            self.print_parts([",undefined,{\"class\":\"", &sc, "\"})}"]);
-                            scope_injected = true;
-                        }
-                        continue;
-                    }
-                    self.print_parts(["${", runtime::SPREAD_ATTRIBUTES, "("]);
-                    self.print_expression(&spread.argument);
-                    self.print(")}");
+                        scope_injected = true;
+                        let props =
+                            js.object([js.prop(SPAN, "class", js.string(&sid.class_value()))]);
+                        js.call_at(
+                            span,
+                            runtime::SPREAD_ATTRIBUTES,
+                            [value, js.id("undefined"), props],
+                        )
+                    } else {
+                        js.call_at(span, runtime::SPREAD_ATTRIBUTES, [value])
+                    };
+                    self.interpolate(spread);
                 }
             }
         }
 
         if inject_define_vars && !define_vars_style_injected {
-            self.print_parts(["${", runtime::ADD_ATTRIBUTE, "($$definedVars, \"style\")}"]);
-            self.define_vars_injected = true;
+            self.dynamic_attribute(opening.name.span(), "style", js.id("$$definedVars"));
         }
 
         if let Some(sid) = scope_id
@@ -680,29 +614,47 @@ impl<'a> AstroCodegen<'a> {
         }
     }
 
-    /// Get attribute value as a string representation for codegen.
-    pub(super) fn get_attr_value_string(attr: &JSXAttribute<'a>) -> String {
+    fn dynamic_attribute(&mut self, span: Span, name: &str, value: Expression<'a>) {
+        self.interpolate(self.js.call_at(
+            span,
+            runtime::ADD_ATTRIBUTE,
+            [value, self.js.string(name)],
+        ));
+    }
+
+    pub(super) fn has_directive_value(attr: &JSXAttribute<'_>) -> bool {
         match &attr.value {
-            Some(JSXAttributeValue::StringLiteral(lit)) => {
-                format!("\"{}\"", escape_double_quotes(lit.value.as_str()))
-            }
+            Some(JSXAttributeValue::StringLiteral(_)) => true,
             Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                if let Some(e) = expr.expression.as_expression() {
-                    let source = expr_to_string(e);
-                    // Template literals don't need parens, but other expressions do
-                    if matches!(e, Expression::TemplateLiteral(_)) {
-                        source
-                    } else {
-                        format!("({source})")
-                    }
-                } else {
-                    "\"\"".to_string()
-                }
+                expr.expression.as_expression().is_some()
             }
-            _ => "\"\"".to_string(),
+            _ => false,
         }
     }
 
+    pub(super) fn transition_value(&mut self, attr: Option<&JSXAttribute<'a>>) -> Expression<'a> {
+        match attr {
+            Some(attr) if Self::has_directive_value(attr) => self.attr_value(attr),
+            _ => self.js.string(""),
+        }
+    }
+
+    pub(super) fn transition(
+        &mut self,
+        span: Span,
+        name: Option<&JSXAttribute<'a>>,
+        animate: Option<&JSXAttribute<'a>>,
+    ) -> Expression<'a> {
+        let js = self.js;
+        let name = self.transition_value(name);
+        let animate = self.transition_value(animate);
+        let hash = self.generate_transition_hash();
+        js.call_at(
+            span,
+            runtime::RENDER_TRANSITION,
+            [js.id(runtime::RESULT), js.string(&hash), animate, name],
+        )
+    }
     /// Generate a hash for transition scope.
     pub(super) fn generate_transition_hash(&mut self) -> String {
         use std::collections::hash_map::DefaultHasher;
@@ -719,22 +671,9 @@ impl<'a> AstroCodegen<'a> {
         Self::to_base32_like(hash)
     }
 
-    /// Print a `style` attribute merged with `$$definedVars` on an HTML element.
-    ///
-    /// The merged value is printed by [`AstroCodegen::print_define_vars_style_value`]
-    /// (shared with the custom-element props path) and wrapped here as
-    /// `${$$addAttribute(<value>, "style")}`.
-    fn print_style_with_define_vars(&mut self, attr: &JSXAttribute<'a>) {
-        self.add_source_mapping_for_span(attr.span);
-        self.print_parts(["${", runtime::ADD_ATTRIBUTE, "("]);
-        self.print_define_vars_style_value(attr);
-        self.print(", \"style\")}");
-    }
-
     /// Print a class attribute with scope class appended.
-    fn print_html_attribute_with_scope(&mut self, attr: &JSXAttribute<'a>, scope_class: &str) {
-        self.add_source_mapping_for_span(attr.span);
-        match &attr.value {
+    fn print_html_attribute_with_scope(&mut self, attr: &mut JSXAttribute<'a>, scope_class: &str) {
+        match &mut attr.value {
             None => {
                 self.print_parts([" class=\"", scope_class, "\""]);
             }
@@ -748,10 +687,12 @@ impl<'a> AstroCodegen<'a> {
                 }
             }
             Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                // Output: ${$$addAttribute((expr ?? "") + " astro-XXXX", "class")}
-                self.print_parts(["${", runtime::ADD_ATTRIBUTE, "(("]);
-                self.print_jsx_expression(&expr.expression);
-                self.print_parts([" ?? \"\") + \" ", scope_class, "\", \"class\")}"]);
+                let value = self.take_jsx_value(&mut expr.expression);
+                self.dynamic_attribute(
+                    attr.name.span(),
+                    "class",
+                    self.js.scoped_class(value, scope_class),
+                );
             }
             _ => {
                 self.print_parts([" class=\"", scope_class, "\""]);
@@ -760,14 +701,15 @@ impl<'a> AstroCodegen<'a> {
     }
 
     /// Print a class:list attribute with scope class appended.
-    fn print_class_list_with_scope(&mut self, attr: &JSXAttribute<'a>, scope_class: &str) {
-        self.add_source_mapping_for_span(attr.span);
-        match &attr.value {
+    fn print_class_list_with_scope(&mut self, attr: &mut JSXAttribute<'a>, scope_class: &str) {
+        match &mut attr.value {
             Some(JSXAttributeValue::ExpressionContainer(expr)) => {
-                // class:list={expr} → ${$$addAttribute([expr, "astro-XXXX"], "class:list")}
-                self.print_parts(["${", runtime::ADD_ATTRIBUTE, "([("]);
-                self.print_jsx_expression(&expr.expression);
-                self.print_parts([")", ", \"", scope_class, "\"], \"class:list\")}"]);
+                let value = self.take_jsx_value(&mut expr.expression);
+                self.dynamic_attribute(
+                    attr.name.span(),
+                    "class:list",
+                    self.js.array([value, self.js.string(scope_class)]),
+                );
             }
             _ => {
                 self.print_parts([" class=\"", scope_class, "\""]);
@@ -776,16 +718,15 @@ impl<'a> AstroCodegen<'a> {
     }
 
     /// Print a single HTML attribute (static or dynamic).
-    fn print_html_attribute(&mut self, attr: &JSXAttribute<'a>) {
+    fn print_html_attribute(&mut self, attr: &mut JSXAttribute<'a>) {
         let name = get_jsx_attribute_name(&attr.name);
         self.print_html_attribute_with_name(attr, &name);
     }
 
     /// Print a single HTML attribute using the given output name (for key renames).
-    fn print_html_attribute_with_name(&mut self, attr: &JSXAttribute<'a>, name: &str) {
-        self.add_source_mapping_for_span(attr.span);
+    fn print_html_attribute_with_name(&mut self, attr: &mut JSXAttribute<'a>, name: &str) {
         let escaped_name = escape_template_literal(name);
-        match &attr.value {
+        match &mut attr.value {
             None => {
                 self.print(" ");
                 self.print(&escaped_name);
@@ -799,12 +740,14 @@ impl<'a> AstroCodegen<'a> {
                     self.print("\"");
                 }
                 JSXAttributeValue::ExpressionContainer(expr) => {
-                    self.print_parts(["${", runtime::ADD_ATTRIBUTE, "("]);
-                    self.print_jsx_expression(&expr.expression);
-                    self.print(", \"");
-                    // Shorthand names can be arbitrary expression text, so escape as a JS string key.
-                    self.print(&escape_double_quotes(name));
-                    self.print("\")}");
+                    let value = self.take_jsx_value(&mut expr.expression);
+                    // Expression shorthand uses the entire expression as the attribute name.
+                    let span = if expr.span == attr.name.span() {
+                        Span::sized(attr.span.start, 1)
+                    } else {
+                        attr.name.span()
+                    };
+                    self.dynamic_attribute(span, name, value);
                 }
                 JSXAttributeValue::Element(el) => {
                     self.print(" ");

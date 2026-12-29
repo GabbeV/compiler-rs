@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { testJSSourcemap } from '../utils.ts';
+import { transform } from '@astrojs/compiler-rs';
+import { TraceMap, originalPositionFor } from '@jridgewell/trace-mapping';
+import { getPositionFor, testJSSourcemap } from '../utils.ts';
 
 describe('js-sourcemaps/template', () => {
 	it('template expression basic', async () => {
@@ -10,7 +12,7 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 5,
+			column: 6,
 			name: null,
 		});
 	});
@@ -21,7 +23,7 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 6,
+			column: 14,
 			name: null,
 		});
 	});
@@ -32,20 +34,35 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 1,
+			column: 11,
 			name: null,
 		});
 	});
 
-	it('html attribute', async () => {
-		const input = `<svg color="#000"></svg>`;
-		const output = await testJSSourcemap(input, 'color');
-		assert.deepStrictEqual(output, {
-			source: 'index.astro',
-			name: null,
-			line: 1,
-			column: 5,
-		});
+	it('maps an undefined component reference after static HTML to its tag', async () => {
+		const input = '<div>\n  <span>Hello</span>\n  <Missing />\n</div>';
+		const { code, map } = await transform(input, { sourcemap: 'external' });
+		const generated = getPositionFor(code, 'Missing,');
+		assert.ok(generated);
+		const original = originalPositionFor(new TraceMap(map), generated);
+		assert.equal(original.line, 3);
+		assert.equal(original.column, 3);
+	});
+
+	it('maps runtime calls to their attributes', async () => {
+		const input = '<div>\n  <p title={title} {...attrs} set:html={html} />\n</div>';
+		const { code, map } = await transform(input, { sourcemap: 'external' });
+		const tracer = new TraceMap(map);
+		for (const [call, attribute] of [
+			['$$addAttribute(', 'title='],
+			['$$spreadAttributes(', '{...'],
+			['$$unescapeHTML(', 'set:html'],
+		]) {
+			const generated = getPositionFor(code, call);
+			assert.ok(generated);
+			const { line, column } = originalPositionFor(tracer, generated);
+			assert.deepStrictEqual({ line, column }, getPositionFor(input, attribute));
+		}
 	});
 
 	it('complex template expression', async () => {
@@ -65,29 +82,7 @@ return <div>{ITEMS}</div>
 			source: 'index.astro',
 			name: null,
 			line: 3,
-			column: 12,
-		});
-	});
-
-	it('attributes', async () => {
-		const input = `<div className="hello" />`;
-		const className = await testJSSourcemap(input, 'className');
-		assert.deepStrictEqual(className, {
-			source: 'index.astro',
-			name: null,
-			line: 1,
-			column: 5,
-		});
-	});
-
-	it('special attributes', async () => {
-		const input = `<div @on.click="fn" />`;
-		const onClick = await testJSSourcemap(input, '@on.click');
-		assert.deepStrictEqual(onClick, {
-			source: 'index.astro',
-			name: null,
-			line: 1,
-			column: 5,
+			column: 13,
 		});
 	});
 });

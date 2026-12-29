@@ -7,33 +7,31 @@
 //!    `extract_slots_from_expression`, etc.).
 //!
 //! 2. **Slot printing** — `impl AstroCodegen` methods that emit the slot objects
-//!    passed to `$$renderComponent` (`print_component_slots`,
-//!    `print_conditional_slot_*`, etc.).
+//!    passed to `$$renderComponent` (`component_slots`,
+//!    `slot_branch`).
 
+use oxc_allocator::TakeIn;
 use oxc_ast::ast::*;
 use oxc_ast_visit::Visit;
-use oxc_span::GetSpan;
+use oxc_span::{ContentEq, GetSpanMut, SPAN, Span};
 use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
-use super::AstroCodegen;
-use super::AwaitDetector;
-use super::escape::escape_double_quotes;
-use super::runtime;
-use super::{expr_to_string, gen_to_string};
+use super::{AstroCodegen, AwaitDetector, runtime};
 use crate::options::CompactMode;
 
 /// Represents a slot attribute value — either a static string or a dynamic expression.
-#[derive(Debug, Clone)]
-pub(super) enum SlotValue {
+#[derive(Debug, Clone, Copy)]
+enum SlotValue<'a> {
     /// Static slot name like `slot="header"`.
-    Static(String),
-    /// Dynamic slot name like `slot={name}` — stores the expression as a string and the attribute span.
-    Dynamic(String, oxc_span::Span),
+    Static(&'a str),
+    /// Dynamic slot name like `slot={name}`.
+    Dynamic(&'a Expression<'a>),
 }
 
 /// Extract the slot attribute value (static or dynamic) from a JSX element's attributes.
-pub(super) fn get_slot_attribute_value(attrs: &[JSXAttributeItem<'_>]) -> Option<SlotValue> {
+fn get_slot_attribute_value<'a>(attrs: &'a [JSXAttributeItem<'a>]) -> Option<SlotValue<'a>> {
     for attr in attrs {
         if let JSXAttributeItem::Attribute(attr) = attr
             && let JSXAttributeName::Identifier(ident) = &attr.name
@@ -41,11 +39,11 @@ pub(super) fn get_slot_attribute_value(attrs: &[JSXAttributeItem<'_>]) -> Option
         {
             match &attr.value {
                 Some(JSXAttributeValue::StringLiteral(lit)) => {
-                    return Some(SlotValue::Static(lit.value.to_string()));
+                    return Some(SlotValue::Static(lit.value.as_str()));
                 }
                 Some(JSXAttributeValue::ExpressionContainer(expr)) => {
                     if let Some(e) = expr.expression.as_expression() {
-                        return Some(SlotValue::Dynamic(expr_to_string(e), attr.span));
+                        return Some(SlotValue::Dynamic(e));
                     }
                 }
                 _ => {}
@@ -55,105 +53,84 @@ pub(super) fn get_slot_attribute_value(attrs: &[JSXAttributeItem<'_>]) -> Option
     None
 }
 
+// Source offsets identify result elements and their async callbacks after the
+// expression moves into the output tree. JSX in a test or local binding is input.
+type SlotBranches = SmallVec<[u32; 4]>;
+
+#[derive(Default)]
+struct SlotAnalysis<'a> {
+    names: Vec<SlotValue<'a>>,
+    branches: SlotBranches,
+    async_slot_callbacks: SmallVec<[u32; 1]>,
+}
+
 /// Information about slots found within an expression container.
 #[derive(Debug)]
-pub(super) enum ExpressionSlotInfo<'a> {
+enum ExpressionSlotInfo<'a> {
     /// No slotted elements found — treat as default slot.
     None,
-    /// Single static slot found — use that slot name for the entire expression.
-    Single(&'a str),
-    /// Single dynamic slot found — use computed `[expr]` key for the entire expression.
-    SingleDynamic(String, oxc_span::Span),
-    /// A `.map()`-style call whose callback yields elements with a slot name
-    /// derived from the callback's own parameters (e.g. `slot={`item-${i}`}`).
-    /// The name can't be hoisted to a computed key — it must be built per
-    /// iteration and merged via `$$mergeSlots(...call.map(...))`.
-    Mapped,
-    /// Multiple different slots found — requires `$$mergeSlots`.
-    Multiple,
+    Single(SlotValue<'a>),
+    /// Arrays and callback-local slot names need a runtime collector.
+    Mapped(SlotBranches, bool),
+    /// Multiple slotted branches determine slot presence at runtime.
+    Multiple(SlotBranches),
 }
 
-/// A collected slot entry — either a static name or a dynamic expression.
-///
-/// `Dynamic` keeps a reference to the slot value's expression so callers can
-/// inspect which identifiers it references (see [`ExpressionSlotInfo::Mapped`]).
-#[derive(Debug)]
-enum CollectedSlot<'a> {
-    Static(&'a str),
-    Dynamic(String, oxc_span::Span, &'a Expression<'a>),
-}
-
-/// Extract slot information from a JSX expression.
-///
-/// Recursively searches for JSX elements with `slot` attributes.
-pub(super) fn extract_slots_from_expression<'a>(
+fn extract_slots_from_expression<'a>(
     expr: &'a JSXExpression<'a>,
+    has_await: bool,
 ) -> ExpressionSlotInfo<'a> {
-    // A callback-bound slot name can't be a hoisted `[expr]` key (out of scope
-    // there), so collect the per-iteration slot objects at runtime instead.
-    if dynamic_slot_references_local_binding(expr) {
-        return ExpressionSlotInfo::Mapped;
+    let Some(inner) = expr.as_expression() else {
+        return ExpressionSlotInfo::None;
+    };
+    let mut slots = SlotAnalysis::default();
+    collect_slots_from_expression(inner, &mut slots);
+    if slots.names.is_empty() {
+        return ExpressionSlotInfo::None;
     }
 
-    // Array literals go through the collector too; spread into `$$mergeSlots`
-    // they'd key by array index.
-    if is_array_slot_expression(expr) {
-        return ExpressionSlotInfo::Mapped;
+    // Arrays need merging by slot name. Callback-local keys must be evaluated inside the callback.
+    let mapped = matches!(inner.get_inner_expression(), Expression::ArrayExpression(_))
+        || dynamic_slot_references_local_binding(inner, &slots.names);
+
+    // A synchronous factory needs the mapped callbacks to return slot objects directly.
+    if mapped && !has_await {
+        slots.branches.extend(slots.async_slot_callbacks);
+    }
+    slots.branches.sort_unstable();
+    if mapped {
+        return ExpressionSlotInfo::Mapped(
+            slots.branches,
+            has_await && mapped_has_async_callback(inner),
+        );
     }
 
-    let mut slots: Vec<CollectedSlot<'a>> = Vec::new();
-    collect_slots_from_expression(expr, &mut slots);
-
-    match slots.len() {
-        0 => ExpressionSlotInfo::None,
-        1 => match slots.remove(0) {
-            CollectedSlot::Static(name) => ExpressionSlotInfo::Single(name),
-            CollectedSlot::Dynamic(expr_str, span, _) => {
-                ExpressionSlotInfo::SingleDynamic(expr_str, span)
-            }
-        },
-        // ≥2 slotted elements route through `$$mergeSlots` so the runtime conditional
-        // decides presence (`Astro.slots.has`) — keyed off count, not names, like Go.
-        _ => ExpressionSlotInfo::Multiple,
+    // Even two branches with the same name must let the runtime decide slot presence.
+    match slots.names.as_slice() {
+        [slot] => ExpressionSlotInfo::Single(*slot),
+        _ => ExpressionSlotInfo::Multiple(slots.branches),
     }
 }
 
-/// Whether `expr` is an array literal (ignoring parens) with slotted elements.
-fn is_array_slot_expression(expr: &JSXExpression<'_>) -> bool {
-    let Some(inner) = expr.as_expression() else {
+fn dynamic_slot_references_local_binding(expr: &Expression<'_>, slots: &[SlotValue<'_>]) -> bool {
+    if !slots
+        .iter()
+        .any(|slot| matches!(slot, SlotValue::Dynamic(_)))
+    {
         return false;
-    };
-    matches!(inner.get_inner_expression(), Expression::ArrayExpression(_))
-        && expression_has_slots(inner)
-}
-
-/// Whether a dynamic slot name references a binding local to `expr` (a callback
-/// param) — such a name can't be hoisted to a `[expr]` key without a `ReferenceError`.
-fn dynamic_slot_references_local_binding(expr: &JSXExpression<'_>) -> bool {
-    let Some(inner) = expr.as_expression() else {
-        return false;
-    };
+    }
     let mut bound = BoundNameCollector::default();
-    bound.visit_expression(inner);
-    if bound.names.is_empty() {
-        return false;
-    }
-    let mut slots = Vec::new();
-    collect_slots_from_inner_expression(inner, &mut slots);
-    slots.iter().any(|slot| match slot {
-        CollectedSlot::Dynamic(_, _, expr) => expression_references_any(expr, &bound.names),
-        CollectedSlot::Static(_) => false,
-    })
+    bound.visit_expression(expr);
+    !bound.names.is_empty()
+        && slots.iter().any(|slot| match slot {
+            SlotValue::Dynamic(expr) => expression_references_any(expr, &bound.names),
+            SlotValue::Static(_) => false,
+        })
 }
 
-/// Whether any callback in the expression is `async`. Over-approximates (also
-/// catches `async` in slot content) — safe, since awaiting a non-promise is a no-op.
-fn mapped_has_async_callback(expr: &JSXExpression<'_>) -> bool {
-    let Some(inner) = expr.as_expression() else {
-        return false;
-    };
+fn mapped_has_async_callback(expr: &Expression<'_>) -> bool {
     let mut detector = AsyncCallbackDetector { found: false };
-    detector.visit_expression(inner);
+    detector.visit_expression(expr);
     detector.found
 }
 
@@ -208,108 +185,43 @@ fn expression_references_any(expr: &Expression<'_>, names: &FxHashSet<String>) -
     checker.found
 }
 
-fn collect_slot_from_attributes<'a>(
-    attrs: &'a [JSXAttributeItem<'a>],
-    slots: &mut Vec<CollectedSlot<'a>>,
-) {
-    for attr in attrs {
-        if let JSXAttributeItem::Attribute(attr) = attr
-            && let JSXAttributeName::Identifier(ident) = &attr.name
-            && ident.name.as_str() == "slot"
-        {
-            match &attr.value {
-                Some(JSXAttributeValue::StringLiteral(lit)) => {
-                    slots.push(CollectedSlot::Static(lit.value.as_str()));
-                    return;
-                }
-                Some(JSXAttributeValue::ExpressionContainer(container)) => {
-                    if let Some(expr) = container.expression.as_expression() {
-                        slots.push(CollectedSlot::Dynamic(
-                            expr_to_string(expr),
-                            attr.span,
-                            expr,
-                        ));
-                        return;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
 fn collect_slots_from_arrow<'a>(
     arrow: &'a oxc_ast::ast::ArrowFunctionExpression<'a>,
-    slots: &mut Vec<CollectedSlot<'a>>,
+    slots: &mut SlotAnalysis<'a>,
 ) {
     if arrow.expression {
         if let Some(oxc_ast::ast::Statement::ExpressionStatement(expr_stmt)) =
             arrow.body.statements.first()
         {
-            collect_slots_from_inner_expression(&expr_stmt.expression, slots);
+            collect_slots_from_expression(&expr_stmt.expression, slots);
         }
     } else {
         collect_slots_from_function_body(&arrow.body, slots);
     }
-}
-
-/// Recursively collect slot entries from a JSX expression.
-fn collect_slots_from_expression<'a>(
-    expr: &'a JSXExpression<'a>,
-    slots: &mut Vec<CollectedSlot<'a>>,
-) {
-    match expr {
-        JSXExpression::JSXElement(el) => {
-            collect_slot_from_attributes(&el.opening_element.attributes, slots);
-        }
-        // A bare `<>` is opaque: its `slot=` children belong to the fragment, not the
-        // parent, which receives the whole fragment as default content. Matches Go.
-        JSXExpression::JSXFragment(_) => {}
-        JSXExpression::ConditionalExpression(cond) => {
-            collect_slots_from_inner_expression(&cond.consequent, slots);
-            collect_slots_from_inner_expression(&cond.alternate, slots);
-        }
-        JSXExpression::LogicalExpression(logic) => {
-            // For &&/|| expressions, the JSX is typically on the right side
-            collect_slots_from_inner_expression(&logic.right, slots);
-        }
-        JSXExpression::ParenthesizedExpression(paren) => {
-            collect_slots_from_inner_expression(&paren.expression, slots);
-        }
-        JSXExpression::ArrowFunctionExpression(arrow) => {
-            collect_slots_from_arrow(arrow, slots);
-        }
-        JSXExpression::CallExpression(call) => {
-            collect_slots_from_call(call, slots);
-        }
-        _ => {
-            if let Some(inner) = expr.as_expression() {
-                collect_slots_from_inner_expression(inner, slots);
-            }
-        }
+    if arrow.r#async {
+        slots.async_slot_callbacks.push(arrow.span.start);
     }
 }
 
-/// Collect slot entries from an inner `Expression` (not `JSXExpression`).
-fn collect_slots_from_inner_expression<'a>(
-    expr: &'a Expression<'a>,
-    slots: &mut Vec<CollectedSlot<'a>>,
-) {
+fn collect_slots_from_expression<'a>(expr: &'a Expression<'a>, slots: &mut SlotAnalysis<'a>) {
     match expr {
         Expression::JSXElement(el) => {
-            collect_slot_from_attributes(&el.opening_element.attributes, slots);
+            slots.branches.push(el.span.start);
+            slots
+                .names
+                .extend(get_slot_attribute_value(&el.opening_element.attributes));
         }
-        // Bare `<>` is opaque — see `collect_slots_from_expression`.
+        // A fragment owns its child slots. Its parent receives the fragment as default content.
         Expression::JSXFragment(_) => {}
         Expression::ConditionalExpression(cond) => {
-            collect_slots_from_inner_expression(&cond.consequent, slots);
-            collect_slots_from_inner_expression(&cond.alternate, slots);
+            collect_slots_from_expression(&cond.consequent, slots);
+            collect_slots_from_expression(&cond.alternate, slots);
         }
         Expression::LogicalExpression(logic) => {
-            collect_slots_from_inner_expression(&logic.right, slots);
+            collect_slots_from_expression(&logic.right, slots);
         }
         Expression::ParenthesizedExpression(paren) => {
-            collect_slots_from_inner_expression(&paren.expression, slots);
+            collect_slots_from_expression(&paren.expression, slots);
         }
         Expression::ArrowFunctionExpression(arrow) => {
             collect_slots_from_arrow(arrow, slots);
@@ -331,58 +243,71 @@ fn collect_slots_from_inner_expression<'a>(
     }
 }
 
-/// Collect slots from a call's arguments and its callee receiver, so a `.map(cb)`
-/// behind another method (`.map(cb).filter(…)`) is still found.
-fn collect_slots_from_call<'a>(call: &'a CallExpression<'a>, slots: &mut Vec<CollectedSlot<'a>>) {
-    collect_slots_from_call_arguments(&call.arguments, slots);
-    if let Some(member) = call.callee.as_member_expression() {
-        collect_slots_from_inner_expression(member.object(), slots);
+// A JSX argument or receiver can name the slot for the whole call, but the
+// call operates on its rendered value.
+fn collect_slots_from_call_input<'a>(expr: &'a Expression<'a>, slots: &mut SlotAnalysis<'a>) {
+    if let Expression::JSXElement(el) = expr {
+        slots
+            .names
+            .extend(get_slot_attribute_value(&el.opening_element.attributes));
+    } else {
+        collect_slots_from_expression(expr, slots);
     }
 }
 
-fn collect_slots_from_array<'a>(arr: &'a ArrayExpression<'a>, slots: &mut Vec<CollectedSlot<'a>>) {
-    for element in &arr.elements {
-        match element {
-            ArrayExpressionElement::SpreadElement(spread) => {
-                collect_slots_from_inner_expression(&spread.argument, slots);
-            }
-            ArrayExpressionElement::Elision(_) => {}
-            _ => {
-                if let Some(expr) = element.as_expression() {
-                    collect_slots_from_inner_expression(expr, slots);
+/// Collect slots from a call's arguments and its callee receiver, so a `.map(cb)`
+/// behind another method (`.map(cb).filter(…)`) is still found.
+fn collect_slots_from_call<'a>(call: &'a CallExpression<'a>, slots: &mut SlotAnalysis<'a>) {
+    if let Some(member) = call.callee.as_member_expression() {
+        // A receiver such as [<Icon />] in [<Icon />].map(...) supplies ordinary
+        // JSX unless it produces named slots itself, as in .map(...).filter(...).
+        let names = slots.names.len();
+        let branches = slots.branches.len();
+        let callbacks = slots.async_slot_callbacks.len();
+        collect_slots_from_call_input(member.object().without_parentheses(), slots);
+        if slots.names.len() == names {
+            slots.branches.truncate(branches);
+            slots.async_slot_callbacks.truncate(callbacks);
+        }
+    }
+    for arg in &call.arguments {
+        let expr = match arg {
+            Argument::SpreadElement(spread) => &spread.argument,
+            _ => arg.to_expression(),
+        }
+        .without_parentheses();
+        let names = slots.names.len();
+        if let Expression::FunctionExpression(func) = expr {
+            if let Some(body) = &func.body {
+                collect_slots_from_function_body(body, slots);
+                if func.r#async {
+                    slots.async_slot_callbacks.push(func.span.start);
                 }
             }
+        } else {
+            collect_slots_from_call_input(expr, slots);
+        }
+        // Slot discovery only considers direct function arguments and ignores
+        // spreads. Their branches still need lowering if the call produces slots.
+        if matches!(arg, Argument::SpreadElement(_))
+            || (matches!(expr, Expression::FunctionExpression(_))
+                && !matches!(arg, Argument::FunctionExpression(_)))
+        {
+            slots.names.truncate(names);
         }
     }
 }
 
-fn expression_has_slots(expr: &Expression<'_>) -> bool {
-    let mut slots = Vec::new();
-    collect_slots_from_inner_expression(expr, &mut slots);
-    !slots.is_empty()
-}
-
-/// Walk into the arguments of a call expression looking for arrow functions
-/// or other expressions that may contain slotted JSX elements.
-/// This handles patterns like `items.map(item => <div slot="name">...</div>)`.
-fn collect_slots_from_call_arguments<'a>(
-    arguments: &'a [oxc_ast::ast::Argument<'a>],
-    slots: &mut Vec<CollectedSlot<'a>>,
-) {
-    for arg in arguments {
-        match arg {
-            oxc_ast::ast::Argument::ArrowFunctionExpression(arrow) => {
-                collect_slots_from_arrow(arrow, slots);
+fn collect_slots_from_array<'a>(arr: &'a ArrayExpression<'a>, slots: &mut SlotAnalysis<'a>) {
+    for element in &arr.elements {
+        match element {
+            ArrayExpressionElement::SpreadElement(spread) => {
+                collect_slots_from_expression(&spread.argument, slots);
             }
-            oxc_ast::ast::Argument::FunctionExpression(func) => {
-                if let Some(body) = &func.body {
-                    collect_slots_from_function_body(body, slots);
-                }
-            }
+            ArrayExpressionElement::Elision(_) => {}
             _ => {
-                // For other argument types, try to recurse as an expression
-                if let Some(expr) = arg.as_expression() {
-                    collect_slots_from_inner_expression(expr, slots);
+                if let Some(expr) = element.as_expression() {
+                    collect_slots_from_expression(expr, slots);
                 }
             }
         }
@@ -392,7 +317,7 @@ fn collect_slots_from_call_arguments<'a>(
 /// Collect slot entries from return statements inside a function body.
 fn collect_slots_from_function_body<'a>(
     body: &'a oxc_ast::ast::FunctionBody<'a>,
-    slots: &mut Vec<CollectedSlot<'a>>,
+    slots: &mut SlotAnalysis<'a>,
 ) {
     for stmt in &body.statements {
         collect_slots_from_statement(stmt, slots);
@@ -402,13 +327,13 @@ fn collect_slots_from_function_body<'a>(
 /// Recursively collect slot entries from statements (looking into return, switch, if, block).
 fn collect_slots_from_statement<'a>(
     stmt: &'a oxc_ast::ast::Statement<'a>,
-    slots: &mut Vec<CollectedSlot<'a>>,
+    slots: &mut SlotAnalysis<'a>,
 ) {
     use oxc_ast::ast::Statement;
     match stmt {
         Statement::ReturnStatement(ret) => {
             if let Some(arg) = &ret.argument {
-                collect_slots_from_inner_expression(arg, slots);
+                collect_slots_from_expression(arg, slots);
             }
         }
         Statement::SwitchStatement(switch_stmt) => {
@@ -482,20 +407,7 @@ impl<'a> AstroCodegen<'a> {
         }
     }
 
-    /// Print the opening of a slot render function: ` async? () => $$render\``.
-    ///
-    /// This is the common suffix after a slot key. After calling this, the
-    /// caller should print the slot body and then close with `` \` ``.
-    fn print_slot_fn_open(&mut self, body_has_await: bool) {
-        let async_prefix = Self::async_prefix(body_has_await);
-        let slot_params = self.get_slot_params();
-        self.print(async_prefix);
-        self.print(slot_params);
-        self.print(runtime::RENDER);
-        self.print("`");
-    }
-
-    fn print_slot_children(&mut self, children: &[&JSXChild<'a>]) {
+    fn print_slot_children(&mut self, children: &mut [&mut JSXChild<'a>]) {
         if self.options.compact == CompactMode::Disabled {
             for child in children {
                 self.print_jsx_child(child);
@@ -507,716 +419,180 @@ impl<'a> AstroCodegen<'a> {
 
     /// Print all children as a single default slot, preserving slot attributes.
     /// Used for custom elements (web components) where the browser handles slots.
-    pub(super) fn print_component_default_slot_only(&mut self, children: &[JSXChild<'a>]) {
-        self.print("{\"default\": ");
-        self.print_slot_fn_open(AwaitDetector::found_in_children(children));
-
-        // DO NOT set skip_slot_attribute — we want to preserve slot="..." for custom elements
-        let rendered: Vec<&JSXChild<'a>> = children
-            .iter()
+    pub(super) fn default_slot(&mut self, children: &mut [JSXChild<'a>]) -> Expression<'a> {
+        let is_async = AwaitDetector::found_in_children(children);
+        let mut rendered: Vec<_> = children
+            .iter_mut()
             .filter(|child| {
                 !(self.options.strip_slot_comments && matches!(child, JSXChild::AstroComment(_)))
             })
             .collect();
-        self.print_slot_children(&rendered);
 
-        self.print("`,}");
+        let body = self.render(|s| s.print_slot_children(&mut rendered));
+        self.js
+            .object([self.js.prop(SPAN, "default", self.slot(body, is_async))])
     }
 
-    /// Categorize children into named/default/dynamic/conditional slots and print them.
-    pub(super) fn print_component_slots(&mut self, children: &[JSXChild<'a>]) {
-        // Categorize children into:
-        // 1. default_children — children without slot attribute
-        // 2. named_slots — single static slot="name", whether a direct element or
-        //    expression-wrapped (`{cond && <div slot="name">}`)
-        // 3. conditional_slots — expressions with multiple different slots (need $$mergeSlots)
-        let mut default_children: Vec<&JSXChild<'a>> = Vec::new();
-        // Direct and expression-wrapped elements share this bucket, keyed by name, so a
-        // plain `slot="x"` and a `{cond && <_ slot="x">}` sibling don't emit a duplicate
-        // (last-wins) object key. Matches the Go compiler.
-        let mut named_slots: Vec<(String, Vec<&JSXChild<'a>>)> = Vec::new();
-        let mut conditional_slots: Vec<&JSXExpressionContainer<'a>> = Vec::new();
-        // `.map()`-style expressions whose slot names derive from the callback's
-        // parameters; merged per iteration via `$$mergeSlots(...call.map(...))`.
-        let mut mapped_dynamic_slots: Vec<&JSXExpressionContainer<'a>> = Vec::new();
+    pub(super) fn component_slots(&mut self, children: &mut [JSXChild<'a>]) -> Expression<'a> {
+        let js = self.js;
+        let mut default_children = Vec::new();
+        // Direct and expression-wrapped siblings with the same slot name share one property.
+        let mut named_slots: Vec<(Expression<'a>, Vec<&mut JSXChild<'a>>)> = Vec::new();
+        let mut dynamic_slots = Vec::new();
+        let mut conditional_slots = Vec::new();
+        let mut mapped_dynamic_slots = Vec::new();
 
-        // Direct elements with slot={expr} (e.g. <Comp slot={name} />)
-        let mut dynamic_slots: Vec<(String, oxc_span::Span, Vec<&JSXChild<'a>>)> = Vec::new();
-        // Expression containers whose single slotted element has a dynamic slot={expr}
-        // e.g. {cond ? <Comp slot={cond ? "meta" : ""} /> : null}
-        let mut dynamic_expression_slots: Vec<(String, oxc_span::Span, &JSXChild<'a>)> = Vec::new();
-
-        for (i, child) in children.iter().enumerate() {
+        let mut children = children.iter_mut().enumerate().peekable();
+        let mut previous_is_expr = false;
+        while let Some((i, child)) = children.next() {
+            let prev_is_expr = std::mem::replace(
+                &mut previous_is_expr,
+                matches!(child, JSXChild::ExpressionContainer(_)),
+            );
             // Skip HTML comments in slots if configured
             if self.options.strip_slot_comments && matches!(child, JSXChild::AstroComment(_)) {
                 continue;
             }
 
-            match child {
-                JSXChild::Element(el) => {
-                    // Check for slot attribute on direct element children
-                    match get_slot_attribute_value(&el.opening_element.attributes) {
-                        Some(SlotValue::Static(slot_name)) => {
-                            // Static slot: slot="name"
-                            if let Some((_, slot_children)) =
-                                named_slots.iter_mut().find(|(name, _)| name == &slot_name)
-                            {
-                                slot_children.push(child);
-                            } else {
-                                named_slots.push((slot_name, vec![child]));
-                            }
-                        }
-                        Some(SlotValue::Dynamic(expr, span)) => {
-                            // Dynamic slot: slot={expr}
-                            dynamic_slots.push((expr, span, vec![child]));
-                        }
-                        None => {
-                            default_children.push(child);
-                        }
-                    }
-                }
+            let slot = match child {
+                JSXChild::Element(el) => get_slot_attribute_value(&el.opening_element.attributes),
                 JSXChild::ExpressionContainer(expr) => {
-                    // Check if expression contains slotted elements
-                    match extract_slots_from_expression(&expr.expression) {
-                        ExpressionSlotInfo::None => {
-                            default_children.push(child);
+                    match extract_slots_from_expression(
+                        &expr.expression,
+                        self.scan_result.has_await,
+                    ) {
+                        ExpressionSlotInfo::None => None,
+                        ExpressionSlotInfo::Single(slot) => Some(slot),
+                        ExpressionSlotInfo::Mapped(branches, is_async) => {
+                            mapped_dynamic_slots.push((
+                                expr.span,
+                                expr.expression.take_in(self.allocator),
+                                branches,
+                                is_async,
+                            ));
+                            continue;
                         }
-                        ExpressionSlotInfo::Single(slot_name) => {
-                            // Group with direct-element slots of the same name so siblings
-                            // don't emit a duplicate (last-wins) object key.
-                            if let Some((_, slot_children)) =
-                                named_slots.iter_mut().find(|(name, _)| name == slot_name)
-                            {
-                                slot_children.push(child);
-                            } else {
-                                named_slots.push((slot_name.to_string(), vec![child]));
-                            }
-                        }
-                        ExpressionSlotInfo::SingleDynamic(expr_str, span) => {
-                            // Expression containing a single element with a dynamic slot={expr}
-                            // Use computed property syntax: [expr]: () => $$render`...`
-                            dynamic_expression_slots.push((expr_str, span, child));
-                        }
-                        ExpressionSlotInfo::Mapped => {
-                            mapped_dynamic_slots.push(expr);
-                        }
-                        ExpressionSlotInfo::Multiple => {
-                            conditional_slots.push(expr);
+                        ExpressionSlotInfo::Multiple(branches) => {
+                            conditional_slots
+                                .push((expr.expression.take_in(self.allocator), branches));
+                            continue;
                         }
                     }
                 }
                 JSXChild::Text(text) => {
-                    // A whitespace-only text node is dropped when it sits
-                    // immediately adjacent to an expression container —
-                    // specifically when it is:
-                    //   • the first child and its next sibling is an expression, OR
-                    //   • directly after an expression sibling.
-                    // This matches the Go compiler's slot child filtering exactly
-                    // and avoids passing leading/trailing whitespace through to
-                    // framework slot renderers (e.g. Vue's <slot />).
+                    // Match the Go compiler's filtering of whitespace beside slot expressions.
                     if text.value.trim().is_empty() {
-                        let prev_is_expr =
-                            i > 0 && matches!(children[i - 1], JSXChild::ExpressionContainer(_));
-                        let next_is_expr = i + 1 < children.len()
-                            && matches!(children[i + 1], JSXChild::ExpressionContainer(_));
-                        let is_first = i == 0;
-                        // Drop if: leading node whose next sibling is an expression,
-                        //       or: node immediately following an expression.
-                        if (is_first && next_is_expr) || prev_is_expr {
+                        let next_is_expr =
+                            matches!(children.peek(), Some((_, JSXChild::ExpressionContainer(_))));
+                        if prev_is_expr || (i == 0 && next_is_expr) {
                             continue;
                         }
                     }
-                    default_children.push(child);
+                    None
                 }
-                _ => {
-                    default_children.push(child);
-                }
-            }
-        }
-
-        // Determine if we need $$mergeSlots wrapper
-        let needs_merge_slots = !conditional_slots.is_empty() || !mapped_dynamic_slots.is_empty();
-
-        if needs_merge_slots {
-            self.print(runtime::MERGE_SLOTS);
-            self.print("(");
-        }
-
-        self.print("{");
-
-        // Print default slot only if there are children with actual content
-        let has_meaningful_content = default_children
-            .iter()
-            .any(|c| Self::jsx_child_has_content(c));
-        if has_meaningful_content {
-            self.print("\"default\": ");
-            self.print_slot_fn_open(AwaitDetector::found_in_refs(&default_children));
-            self.print_slot_children(&default_children);
-            self.print("`,");
-        }
-
-        // Print named slots — direct and expression-wrapped elements sharing a name
-        // render under one key, bodies concatenated, like the default slot's children.
-        for (name, slot_children) in &named_slots {
-            self.print("\"");
-            self.print(&escape_double_quotes(name));
-            self.print("\": ");
-            self.print_slot_fn_open(AwaitDetector::found_in_refs(slot_children));
-            // Skip slot attribute when printing these children
-            let prev = self.skip_slot_attribute;
-            self.skip_slot_attribute = true;
-            self.print_slot_children(slot_children);
-            self.skip_slot_attribute = prev;
-            self.print("`,");
-        }
-
-        // Print dynamic slots (elements with slot={expr}) using computed property syntax
-        for (expr, span, slot_children) in &dynamic_slots {
-            self.add_source_mapping_for_span(*span);
-            self.print("[");
-            self.print(expr);
-            self.print("]: ");
-            self.print_slot_fn_open(AwaitDetector::found_in_refs(slot_children));
-            let prev = self.skip_slot_attribute;
-            self.skip_slot_attribute = true;
-            self.print_slot_children(slot_children);
-            self.skip_slot_attribute = prev;
-            self.print("`,");
-        }
-
-        // Print dynamic expression slots — expressions that contain a single element with
-        // a dynamic slot={expr}. Use a computed property key matching the Go compiler:
-        //   [expr]: () => $$render`${cond ? $$render`${$$renderComponent(...)}` : null}`
-        for (expr_str, span, child) in &dynamic_expression_slots {
-            self.add_source_mapping_for_span(*span);
-            self.print("[");
-            self.print(expr_str);
-            self.print("]: ");
-            self.print_slot_fn_open(AwaitDetector::found_in_child(child));
-            // Name lives in the object key now — strip the redundant `slot={…}` attr.
-            let prev = self.skip_slot_attribute;
-            self.skip_slot_attribute = true;
-            self.print_jsx_child(child);
-            self.skip_slot_attribute = prev;
-            self.print("`,");
-        }
-
-        self.print("}");
-
-        // Print conditional slots (expressions with multiple slots) for $$mergeSlots
-        for expr in &conditional_slots {
-            self.print(",");
-            self.print_conditional_slot_expression(expr);
-        }
-
-        for expr in &mapped_dynamic_slots {
-            self.print(",");
-            self.print_mapped_dynamic_slot(expr);
-        }
-
-        if needs_merge_slots {
-            self.print(")");
-        }
-    }
-
-    /// Wrap a callback-bound-dynamic-slot expression in a runtime collector that
-    /// merges its slot objects, whatever shape (array/promise/nested) it yields.
-    fn print_mapped_dynamic_slot(&mut self, expr: &JSXExpressionContainer<'a>) {
-        self.add_source_mapping_for_span(expr.span);
-        let prev_wrap = self.wrap_arrow_slot_object;
-        let prev_skip = self.skip_slot_attribute;
-        self.wrap_arrow_slot_object = true;
-        // The slot name now lives in the object key, so strip the redundant
-        // `slot={…}` attribute from the element — matching the static `.map()` case.
-        self.skip_slot_attribute = true;
-
-        // Async callbacks yield promises the collector must await; otherwise the
-        // sync collector is used.
-        let has_async = self.scan_result.has_await && mapped_has_async_callback(&expr.expression);
-
-        let (prefix, suffix): (&str, &str) = if has_async {
-            (
-                "await (async function $$collectSlots($$v) { \
-                 $$v = await $$v; \
-                 return Array.isArray($$v) \
-                 ? Object.assign({}, ...await Promise.all($$v.map($$collectSlots))) \
-                 : $$v && typeof $$v === \"object\" ? $$v : {}; })(",
-                ")",
-            )
-        } else {
-            (
-                "(function $$collectSlots($$v) { \
-                 return Array.isArray($$v) \
-                 ? $$v.reduce((a, x) => Object.assign(a, $$collectSlots(x)), {}) \
-                 : $$v && typeof $$v === \"object\" ? $$v : {}; })(",
-                ")",
-            )
-        };
-
-        self.print(prefix);
-        if let Some(inner) = expr.expression.as_expression() {
-            self.print_conditional_slot_branch_expr(inner);
-        }
-        self.print(suffix);
-
-        self.wrap_arrow_slot_object = prev_wrap;
-        self.skip_slot_attribute = prev_skip;
-    }
-
-    /// Print an expression with multiple conditional slots for `$$mergeSlots`.
-    ///
-    /// Transforms: `cond ? <div slot="a"> : <div slot="b">`
-    /// Into: `cond ? {"a": () => $$render`<div>`} : {"b": () => $$render`<div>`}`
-    fn print_conditional_slot_expression(&mut self, expr: &JSXExpressionContainer<'a>) {
-        self.print_conditional_slot_expr(&expr.expression);
-    }
-
-    fn print_conditional_slot_ternary(&mut self, cond: &oxc_ast::ast::ConditionalExpression<'a>) {
-        self.add_source_mapping_for_span(cond.span);
-        self.print_expression(&cond.test);
-        self.print(" ? ");
-        self.print_conditional_slot_branch(&cond.consequent);
-        self.print(" : ");
-        self.print_conditional_slot_branch(&cond.alternate);
-    }
-
-    fn print_conditional_slot_expr(&mut self, expr: &JSXExpression<'a>) {
-        match expr {
-            JSXExpression::ConditionalExpression(cond) => {
-                self.print_conditional_slot_ternary(cond);
-            }
-            JSXExpression::ArrowFunctionExpression(arrow) => {
-                self.add_source_mapping_for_span(arrow.span);
-                self.print_slot_aware_arrow_function(arrow);
-            }
-            _ => {
-                if let Some(inner) = expr.as_expression() {
-                    self.print_conditional_slot_branch_expr(inner);
-                } else {
-                    self.print_jsx_expression(expr);
-                }
-            }
-        }
-    }
-
-    /// Print an expression that might contain conditional slot returns.
-    fn print_conditional_slot_branch_expr(&mut self, expr: &Expression<'a>) {
-        match expr {
-            Expression::ArrowFunctionExpression(arrow) => {
-                self.add_source_mapping_for_span(arrow.span);
-                self.print_slot_aware_arrow_function(arrow);
-            }
-            Expression::FunctionExpression(func) => {
-                self.print_slot_aware_function_expression(func);
-            }
-            Expression::ParenthesizedExpression(paren) => {
-                self.print_conditional_slot_branch_expr(&paren.expression);
-            }
-            Expression::ConditionalExpression(cond) => {
-                self.print_conditional_slot_ternary(cond);
-            }
-            Expression::CallExpression(call) => {
-                self.print_slot_aware_call_expression(call);
-            }
-            Expression::ChainExpression(chain) => {
-                if let oxc_ast::ast::ChainElement::CallExpression(call) = &chain.expression {
-                    self.print_slot_aware_call_expression(call);
-                } else {
-                    self.print_expression(expr);
-                }
-            }
-            Expression::ArrayExpression(arr) => {
-                self.print_slot_aware_array(arr);
-            }
-            Expression::LogicalExpression(logic) => {
-                self.print_logical_slot_branch(logic);
-            }
-            _ => {
-                self.print_expression(expr);
-            }
-        }
-    }
-
-    /// Recurse into the right operand so its slotted elements get wrapped in slot
-    /// objects, preserving parens so `a && (b ? X : Y)` does not re-bind as `(a && b) ? X : Y`.
-    fn print_logical_slot_branch(&mut self, logic: &oxc_ast::ast::LogicalExpression<'a>) {
-        self.add_source_mapping_for_span(logic.span);
-        self.print_expression(&logic.left);
-        self.print(match logic.operator {
-            oxc_ast::ast::LogicalOperator::And => " && ",
-            oxc_ast::ast::LogicalOperator::Or => " || ",
-            oxc_ast::ast::LogicalOperator::Coalesce => " ?? ",
-        });
-        if let Expression::ParenthesizedExpression(paren) = &logic.right {
-            self.print("(");
-            self.print_conditional_slot_branch(&paren.expression);
-            self.print(")");
-        } else {
-            self.print_conditional_slot_branch(&logic.right);
-        }
-    }
-
-    /// Print a callee, transforming a slot-producing receiver (`.map(cb).filter(…)`)
-    /// too. The receiver is parenthesised so `(await x).map(…)` keeps its precedence
-    /// (redundant parens are dropped by the TS-strip pass).
-    fn print_slot_aware_callee(&mut self, callee: &Expression<'a>) {
-        match callee {
-            Expression::StaticMemberExpression(member) if expression_has_slots(&member.object) => {
-                self.print("(");
-                self.print_conditional_slot_branch_expr(&member.object);
-                self.print(")");
-                self.print(if member.optional { "?." } else { "." });
-                self.print(member.property.name.as_str());
-            }
-            Expression::ComputedMemberExpression(member)
-                if expression_has_slots(&member.object) =>
-            {
-                self.print("(");
-                self.print_conditional_slot_branch_expr(&member.object);
-                self.print(")");
-                self.print(if member.optional { "?.[" } else { "[" });
-                self.print_expression(&member.expression);
-                self.print("]");
-            }
-            _ => self.print_callee(callee),
-        }
-    }
-
-    /// Print an array literal, transforming each slotted element into a slot object.
-    fn print_slot_aware_array(&mut self, arr: &oxc_ast::ast::ArrayExpression<'a>) {
-        self.print("[");
-        let mut first = true;
-        for element in &arr.elements {
-            if !first {
-                self.print(", ");
-            }
-            first = false;
-            match element {
-                oxc_ast::ast::ArrayExpressionElement::SpreadElement(spread) => {
-                    self.print("...");
-                    self.print_conditional_slot_branch(&spread.argument);
-                }
-                oxc_ast::ast::ArrayExpressionElement::Elision(_) => {}
-                _ => {
-                    if let Some(expr) = element.as_expression() {
-                        self.print_conditional_slot_branch(expr);
-                    }
-                }
-            }
-        }
-        self.print("]");
-    }
-
-    /// Print a call expression where callback arguments may return slotted JSX.
-    fn print_slot_aware_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        self.print_slot_aware_callee(&call.callee);
-        if call.optional {
-            self.print("?.");
-        }
-        // Print arguments — route arrow/function args through slot-aware printing
-        self.print("(");
-        let mut first = true;
-        for arg in &call.arguments {
-            if !first {
-                self.print(", ");
-            }
-            first = false;
-            match arg {
-                oxc_ast::ast::Argument::SpreadElement(spread) => {
-                    self.print("...");
-                    self.print_conditional_slot_branch_expr(&spread.argument);
-                }
-                _ => {
-                    if let Some(expr) = arg.as_expression() {
-                        self.print_conditional_slot_branch_expr(expr);
-                    }
-                }
-            }
-        }
-        self.print(")");
-    }
-
-    /// Print an arrow function where return statements may contain slotted JSX.
-    ///
-    /// Transforms `return <div slot="a">A</div>` into
-    /// `return {"a": () => $$render\`<div>A</div>\`}`
-    fn print_slot_aware_arrow_function(
-        &mut self,
-        arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
-        self.add_source_mapping_for_span(arrow.span);
-        // A mapped async callback drops its `async` when the factory is sync:
-        // there's no `await` to relocate, so the keyword is inert and keeping it
-        // would make `.map()` return promises that `$$mergeSlots` can't merge.
-        let inert_async = self.wrap_arrow_slot_object && !self.scan_result.has_await;
-        self.print_arrow_params_with_async(arrow, arrow.r#async && !inert_async);
-
-        if arrow.expression {
-            // Expression body
-            if let Some(expr) = arrow.body.statements.first()
-                && let oxc_ast::ast::Statement::ExpressionStatement(expr_stmt) = expr
-            {
-                // In a concise body, a returned slot object literal must be
-                // parenthesised so its leading `{` isn't read as a block.
-                let wrap = self.wrap_arrow_slot_object;
-                if wrap {
-                    self.print("(");
-                }
-                self.print_conditional_slot_branch(&expr_stmt.expression);
-                if wrap {
-                    self.print(")");
-                }
-            }
-        } else {
-            // Keep `wrap_arrow_slot_object` set: a nested map's inner arrow still
-            // needs its object body parenthesised even inside this block's `return`.
-            self.print("{\n");
-            for stmt in &arrow.body.statements {
-                self.print_slot_aware_statement(stmt);
-            }
-            self.print("}");
-        }
-    }
-
-    /// Print a `function`-expression callback whose `return`s may contain slotted JSX.
-    fn print_slot_aware_function_expression(&mut self, func: &oxc_ast::ast::Function<'a>) {
-        self.add_source_mapping_for_span(func.span);
-        // Drop an inert `async` for the same reason as a mapped arrow callback.
-        let inert_async = self.wrap_arrow_slot_object && !self.scan_result.has_await;
-        if func.r#async && !inert_async {
-            self.print("async ");
-        }
-        self.print("function");
-        if func.generator {
-            self.print("*");
-        }
-        if let Some(id) = &func.id {
-            self.print(" ");
-            self.print(id.name.as_str());
-        }
-        self.print("(");
-        self.print_formal_parameters(&func.params);
-        self.print(") ");
-        if let Some(body) = &func.body {
-            self.print("{\n");
-            for stmt in &body.statements {
-                self.print_slot_aware_statement(stmt);
-            }
-            self.print("}");
-        }
-    }
-
-    /// Print a statement where return values may contain slotted JSX.
-    fn print_slot_aware_statement(&mut self, stmt: &oxc_ast::ast::Statement<'a>) {
-        use oxc_ast::ast::Statement;
-        match stmt {
-            Statement::ReturnStatement(ret) => {
-                self.add_source_mapping_for_span(ret.span);
-                self.print("return ");
-                if let Some(arg) = &ret.argument {
-                    self.print_conditional_slot_branch(arg);
-                }
-                self.print(";\n");
-            }
-            Statement::SwitchStatement(switch_stmt) => {
-                self.add_source_mapping_for_span(switch_stmt.span);
-                self.print("switch (");
-                self.print_expression(&switch_stmt.discriminant);
-                self.print(") {\n");
-                for case in &switch_stmt.cases {
-                    self.add_source_mapping_for_span(case.span);
-                    if let Some(test) = &case.test {
-                        self.print("case ");
-                        self.print_expression(test);
-                        self.print(":");
+                _ => None,
+            };
+            match slot {
+                Some(SlotValue::Static(name)) => {
+                    let name = self.component_string(SPAN, name);
+                    if let Some((_, group)) = named_slots
+                        .iter_mut()
+                        .find(|(key, _)| key.content_eq(&name))
+                    {
+                        group.push(child);
                     } else {
-                        self.print("default:");
+                        named_slots.push((name, vec![child]));
                     }
-                    for s in &case.consequent {
-                        self.print_slot_aware_statement(s);
-                    }
-                    self.print("\n");
                 }
-                self.print("}");
-            }
-            Statement::BlockStatement(block) => {
-                self.add_source_mapping_for_span(block.span);
-                self.print("{\n");
-                for s in &block.body {
-                    self.print_slot_aware_statement(s);
-                }
-                self.print("}");
-            }
-            Statement::IfStatement(if_stmt) => {
-                self.add_source_mapping_for_span(if_stmt.span);
-                self.print("if (");
-                self.print_expression(&if_stmt.test);
-                self.print(") ");
-                self.print_slot_aware_statement(&if_stmt.consequent);
-                if let Some(alt) = &if_stmt.alternate {
-                    self.print(" else ");
-                    self.print_slot_aware_statement(alt);
-                }
-            }
-            Statement::TryStatement(try_stmt) => {
-                self.add_source_mapping_for_span(try_stmt.span);
-                self.print("try {\n");
-                for s in &try_stmt.block.body {
-                    self.print_slot_aware_statement(s);
-                }
-                self.print("}");
-                if let Some(handler) = &try_stmt.handler {
-                    self.print(" catch");
-                    self.print_catch_param(handler);
-                    self.print(" {\n");
-                    for s in &handler.body.body {
-                        self.print_slot_aware_statement(s);
-                    }
-                    self.print("}");
-                }
-                if let Some(finalizer) = &try_stmt.finalizer {
-                    self.print(" finally {\n");
-                    for s in &finalizer.body {
-                        self.print_slot_aware_statement(s);
-                    }
-                    self.print("}");
-                }
-                self.print("\n");
-            }
-            Statement::ForStatement(for_stmt) => {
-                self.add_source_mapping_for_span(for_stmt.span);
-                self.print("for(");
-                if let Some(init) = &for_stmt.init {
-                    let code = gen_to_string(init);
-                    self.print(&code);
-                }
-                self.print(";");
-                if let Some(test) = &for_stmt.test {
-                    self.print_expression(test);
-                }
-                self.print(";");
-                if let Some(update) = &for_stmt.update {
-                    self.print_expression(update);
-                }
-                self.print(") ");
-                self.print_slot_aware_statement(&for_stmt.body);
-                self.print("\n");
-            }
-            Statement::ForInStatement(for_in) => {
-                self.add_source_mapping_for_span(for_in.span);
-                self.print("for(");
-                self.print_for_statement_left(&for_in.left);
-                self.print(" in ");
-                self.print_expression(&for_in.right);
-                self.print(") ");
-                self.print_slot_aware_statement(&for_in.body);
-                self.print("\n");
-            }
-            Statement::ForOfStatement(for_of) => {
-                self.add_source_mapping_for_span(for_of.span);
-                self.print(if for_of.r#await { "for await(" } else { "for(" });
-                self.print_for_statement_left(&for_of.left);
-                self.print(" of ");
-                self.print_expression(&for_of.right);
-                self.print(") ");
-                self.print_slot_aware_statement(&for_of.body);
-                self.print("\n");
-            }
-            Statement::WhileStatement(while_stmt) => {
-                self.add_source_mapping_for_span(while_stmt.span);
-                self.print("while (");
-                self.print_expression(&while_stmt.test);
-                self.print(") ");
-                self.print_slot_aware_statement(&while_stmt.body);
-                self.print("\n");
-            }
-            Statement::DoWhileStatement(do_while) => {
-                self.add_source_mapping_for_span(do_while.span);
-                self.print("do ");
-                self.print_slot_aware_statement(&do_while.body);
-                self.print(" while (");
-                self.print_expression(&do_while.test);
-                self.print(");\n");
-            }
-            Statement::LabeledStatement(labeled) => {
-                self.add_source_mapping_for_span(labeled.span);
-                self.print(&labeled.label.name);
-                self.print(": ");
-                self.print_slot_aware_statement(&labeled.body);
-            }
-            _ => {
-                self.add_source_mapping_for_span(stmt.span());
-                let code = gen_to_string(stmt);
-                self.print(&code);
-                self.print("\n");
+                Some(SlotValue::Dynamic(expr)) => dynamic_slots.push((self.lower(expr), child)),
+                None => default_children.push(child),
             }
         }
+
+        let mut props = vec![];
+        if default_children
+            .iter()
+            .any(|c| Self::jsx_child_has_content(c))
+        {
+            let is_async = AwaitDetector::found_in_refs(&default_children);
+            let body = self.render(|s| s.print_slot_children(&mut default_children));
+            props.push(js.prop(SPAN, "default", self.slot(body, is_async)));
+        }
+        let prev = std::mem::replace(&mut self.skip_slot_attribute, true);
+        for (name, mut children) in named_slots {
+            let is_async = AwaitDetector::found_in_refs(&children);
+            let body = self.render(|s| s.print_slot_children(&mut children));
+            props.push(js.property(SPAN, name.into(), self.slot(body, is_async), false));
+        }
+        // Direct slots get the head instruction before a conditional branch can claim it.
+        dynamic_slots.sort_by_key(|(_, child)| matches!(child, JSXChild::ExpressionContainer(_)));
+        for (key, child) in dynamic_slots {
+            let is_async = AwaitDetector::found_in_child(child);
+            let body = self.render(|s| s.print_slot_children(&mut [child]));
+            props.push(js.property(SPAN, key.into(), self.slot(body, is_async), true));
+        }
+        self.skip_slot_attribute = prev;
+        let object = js.object(props);
+        if conditional_slots.is_empty() && mapped_dynamic_slots.is_empty() {
+            return object;
+        }
+        let mut args = vec![object];
+        for (expr, branches) in conditional_slots {
+            args.push(self.lower_expression(expr.into_expression(), &branches));
+        }
+        for (span, expr, branches, is_async) in mapped_dynamic_slots {
+            self.skip_slot_attribute = true;
+            let value = self.lower_expression(expr.into_expression(), &branches);
+            self.skip_slot_attribute = prev;
+            args.push(self.collect_slots(span, value, is_async));
+        }
+        js.call(runtime::MERGE_SLOTS, args)
     }
 
-    pub(super) fn print_conditional_slot_branch(&mut self, expr: &Expression<'a>) {
-        match expr {
-            Expression::JSXElement(el) => {
-                self.add_source_mapping_for_span(el.span);
-                // Extract slot attribute — static or dynamic
-                match get_slot_attribute_value(&el.opening_element.attributes) {
-                    Some(SlotValue::Static(slot_name)) => {
-                        self.print("{\"");
-                        self.print(&escape_double_quotes(&slot_name));
-                        self.print("\": ");
-                        self.print_slot_fn_open(AwaitDetector::found_in_element(el));
-                        let prev = self.skip_slot_attribute;
-                        self.skip_slot_attribute = true;
-                        self.print_jsx_element(el);
-                        self.skip_slot_attribute = prev;
-                        self.print("`}");
-                    }
-                    Some(SlotValue::Dynamic(expr_str, span)) => {
-                        // Dynamic slot: use computed property key [expr]
-                        self.add_source_mapping_for_span(span);
-                        self.print("{[");
-                        self.print(&expr_str);
-                        self.print("]: ");
-                        self.print_slot_fn_open(AwaitDetector::found_in_element(el));
-                        // Name lives in the object key — strip the redundant `slot={…}`
-                        // attr. (Custom elements/root-level keep theirs via other paths;
-                        // Go leaves it on here, inconsistently — sanctioned divergence.)
-                        let prev = self.skip_slot_attribute;
-                        self.skip_slot_attribute = true;
-                        self.print_jsx_element(el);
-                        self.skip_slot_attribute = prev;
-                        self.print("`}");
-                    }
-                    None => {
-                        // No slot attribute — print as default
-                        self.print("{\"default\": ");
-                        self.print_slot_fn_open(AwaitDetector::found_in_element(el));
-                        self.print_jsx_element(el);
-                        self.print("`}");
-                    }
-                }
-            }
-            Expression::ParenthesizedExpression(paren) => {
-                self.print_conditional_slot_branch(&paren.expression);
-            }
-            Expression::ConditionalExpression(cond) => {
-                // Nested ternary
-                self.print_conditional_slot_ternary(cond);
-            }
-            Expression::LogicalExpression(logic) => {
-                self.print_logical_slot_branch(logic);
-            }
-            Expression::ArrayExpression(arr) => {
-                self.print_slot_aware_array(arr);
-            }
-            Expression::CallExpression(_)
-            | Expression::ChainExpression(_)
-            | Expression::ArrowFunctionExpression(_) => {
-                self.print_conditional_slot_branch_expr(expr);
-            }
-            _ => {
-                // Other expression types — use default codegen
-                self.print_expression(expr);
-            }
+    pub(super) fn slot_branch(&mut self, el: &mut JSXElement<'a>) -> Expression<'a> {
+        let js = self.js;
+        let key = get_slot_attribute_value(&el.opening_element.attributes);
+        let prev = self.skip_slot_attribute;
+        self.skip_slot_attribute |= key.is_some();
+        let span = el.opening_element.span;
+        let (key, computed) = match key {
+            Some(SlotValue::Dynamic(expr)) => (self.lower(expr), true),
+            Some(SlotValue::Static(name)) => (self.component_string(span, name), false),
+            None => (js.string_at(span, "default"), false),
+        };
+        let is_async = AwaitDetector::found_in_element(el);
+        let body = self.render(|s| s.print_jsx_element(el));
+        self.skip_slot_attribute = prev;
+        let slot = self.slot(body, is_async);
+        js.object([js.property(span, key.into(), slot, computed)])
+    }
+
+    // Mapped slots may yield nested arrays or promises. Resolve them before merging the slot objects.
+    fn collect_slots(&self, span: Span, value: Expression<'a>, is_async: bool) -> Expression<'a> {
+        let source = if is_async {
+            r#"(async function $$collectSlots($$v) {
+                $$v = await $$v;
+                return Array.isArray($$v)
+                    ? Object.assign({}, ...await Promise.all($$v.map($$collectSlots)))
+                    : $$v && typeof $$v === "object" ? $$v : {};
+            })"#
+        } else {
+            r#"(function $$collectSlots($$v) {
+                return Array.isArray($$v)
+                    ? $$v.reduce((a, x) => Object.assign(a, $$collectSlots(x)), {})
+                    : $$v && typeof $$v === "object" ? $$v : {};
+            })"#
+        };
+        let mut collector = self
+            .js
+            .parse_synthetic(source, None)
+            .expect("valid slot collector");
+        *collector.without_parentheses_mut().span_mut() = span;
+        let call = self.js.invoke(collector, [value]);
+        if is_async {
+            self.js.0.expression_await(span, call)
+        } else {
+            call
         }
     }
 }

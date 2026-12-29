@@ -28,6 +28,49 @@ fn test_basic_no_frontmatter() {
 }
 
 #[test]
+fn test_js_syntax_in_template_expressions() {
+    let output = compile_astro("<p>{[1,,].length} {({ get x() { return 1 } }).x}</p>");
+    assert!(output.contains("[1, ,].length"));
+    assert!(output.contains("get x()"));
+}
+
+#[test]
+fn test_jsx_in_template_literal_interpolation() {
+    let output = compile_astro("<p>{tag`a${(() => <span>ok</span>)()}b`}</p>");
+    assert!(output.contains("() => $$render`<span>ok</span>`"));
+}
+
+#[test]
+fn test_astro_global_args_in_module_context() {
+    let compile = |args: &str| {
+        compile_astro_with_options(
+            "{Astro.url}",
+            TransformOptions::new()
+                .with_astro_global_args(args)
+                .with_sourcemap(crate::SourcemapOption::External),
+        )
+    };
+    let result = compile("await getURL(), options");
+    assert!(result.diagnostics.is_empty());
+    assert!(
+        result
+            .code
+            .contains("$$createAstro(await getURL(), options)")
+    );
+    let result = compile("await import(/* @vite-ignore */ url)");
+    assert!(
+        result.code.contains("/* @vite-ignore */"),
+        "{}",
+        result.code
+    );
+    let map = oxc_sourcemap::SourceMap::from_json_string(&result.map).unwrap();
+    assert_eq!(map.get_source_content(0).unwrap().as_ref(), "{Astro.url}");
+    for args in ["url) trailing", "url), other(", "url) //"] {
+        assert!(!compile(args).diagnostics.is_empty(), "{args}");
+    }
+}
+
+#[test]
 fn test_basic_with_frontmatter() {
     let source = r"---
 const href = '/about';
@@ -759,6 +802,15 @@ const seo = { title: 'Hello' } satisfies SEOProps;
 }
 
 #[test]
+fn test_metadata_import_preserves_with_clause() {
+    let output = compile_astro("---\nimport x from './x.js' with {};\n---\n<p>{x}</p>");
+    assert!(
+        output.contains(r#"import * as $$module1 from "./x.js" with {}"#),
+        "{output}"
+    );
+}
+
+#[test]
 fn test_type_only_import_stripped() {
     let source = r"---
 import type { Props } from './types';
@@ -1343,7 +1395,7 @@ return (<Comp />);
 
 // === Slot collection from loop/control-flow statements ===
 // These use .map() callbacks so the slot collector walks through
-// collect_slots_from_call_arguments -> collect_slots_from_function_body ->
+// collect_slots_from_call -> collect_slots_from_function_body ->
 // collect_slots_from_statement. Assertions check for "content": (property key)
 // to verify the slot was collected as a named slot, not just present in HTML.
 
@@ -1782,6 +1834,23 @@ fn test_boolean_attribute() {
 // === set:html and set:text directives ===
 
 #[test]
+fn test_component_set_directives_require_a_value() {
+    let output = compile_astro(
+        r#"<Card set:text>Text</Card><Card set:html={}>Html</Card><Card set:text="" set:html>Hidden</Card>"#,
+    );
+    assert!(
+        output.contains(r#""set:text": true"#) && output.contains("Text"),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#""set:html": void 0"#) && output.contains("Html"),
+        "{output}"
+    );
+    assert!(!output.contains("Hidden"), "{output}");
+    assert!(!output.contains(r#""set:html": true"#), "{output}");
+}
+
+#[test]
 fn test_set_html_directive() {
     let source = r#"---
 const html = "<strong>bold</strong>";
@@ -1873,6 +1942,21 @@ fn test_transition_name_on_element() {
 }
 
 #[test]
+fn test_empty_transition_directives() {
+    let output = compile_astro(
+        "<div transition:name transition:animate={} /><Card transition:name={} transition:animate transition:persist-props /><Card transition:persist-props={} />",
+    );
+    assert_eq!(output.matches(r#", "", "")"#).count(), 2, "{output}");
+    assert_eq!(
+        output
+            .matches(r#""data-astro-transition-persist-props": """#)
+            .count(),
+        2,
+        "{output}"
+    );
+}
+
+#[test]
 fn test_transition_persist_on_element() {
     let source = r"<div transition:persist>content</div>";
     let output = compile_astro(source);
@@ -1885,6 +1969,91 @@ fn test_transition_persist_on_element() {
 }
 
 // === Test 4: Slot analysis tests (through full compilation) ===
+
+#[test]
+fn test_custom_element_preserves_child_slot_in_named_slot() {
+    let output =
+        compile_astro(r#"<Layout><my-el slot="header"><span slot="inner" /></my-el></Layout>"#);
+    assert!(output.contains(r#"slot="inner""#), "{output}");
+}
+
+#[test]
+fn test_mapped_default_slot_skips_nested_slot_attributes() {
+    let output =
+        compile_astro(r#"<Layout>{[<i slot="a"/>, <div><p slot={missing}/></div>]}</Layout>"#);
+    assert!(output.contains("<div><p></p></div>"), "{output}");
+}
+
+#[test]
+fn test_slot_inputs_are_rendered_as_jsx() {
+    let output = compile_astro(
+        r#"<Layout>
+        {show(<Icon />) ? <p slot="a" /> : <p slot="b" />}
+        {[<Icon />].map((icon, i) => <span slot={i}>{icon}</span>)}
+        {Array.of(<p slot="content">A</p>).map((el, i) => <div slot={i}>{el}</div>)}
+        {[(<b slot="a">ok</b>).render(writer)]}
+        {helper(<p slot="title">Title</p>)}
+    </Layout>"#,
+    );
+    assert!(output.contains("show($$render`"), "{output}");
+    assert!(output.contains("[$$render`"), "{output}");
+    assert!(
+        output.contains("Array.of($$render`") && output.contains("<p>A</p>"),
+        "{output}"
+    );
+    assert!(output.contains("<b>ok</b>`.render(writer)"), "{output}");
+    assert!(output.contains(r#""title": () =>"#), "{output}");
+    assert!(output.contains("[i]: () =>"), "{output}");
+}
+
+#[test]
+fn test_function_child_and_spread_arguments_keep_default_slot() {
+    for child in [
+        "function(name) { return <p slot={name}>Title</p> }",
+        "count(...['heading'].map(name => <p slot={name} />))",
+    ] {
+        let output = compile_astro(&format!("<Layout>{{{child}}}</Layout>"));
+        assert!(output.contains(r#""default": () =>"#), "{output}");
+        assert!(!output.contains("$$collectSlots"), "{output}");
+    }
+}
+
+#[test]
+fn test_mapped_default_slot_alongside_named_slot() {
+    for callback in ["i => <p>{i}</p>", "async i => <p>{i}</p>"] {
+        let output = compile_astro(&format!(
+            r#"<Layout>{{[<h1 slot="heading" />, ...items.map({callback})]}}</Layout>"#
+        ));
+        assert!(
+            output.contains(r#"items.map((i) => ({ "default": () =>"#),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn test_async_slot_callbacks() {
+    let output = compile_astro(
+        r#"<Layout>
+        {helper(async () => cond ? <p slot="a" /> : <p slot="b" />)}
+        {[<h1 slot="heading" />, ...items.map(async i => getSlot(i))]}
+    </Layout>"#,
+    );
+    assert!(output.contains("helper(async () =>"), "{output}");
+    assert!(output.contains("items.map((i) => getSlot(i))"), "{output}");
+}
+
+#[test]
+fn test_slot_array_in_call_argument() {
+    let output = compile_astro(
+        "<Layout>{items.map(i => <p slot={i}/>).concat([<footer>Body</footer>], ...[[<aside />]])}</Layout>",
+    );
+    assert!(
+        output.contains(r#".concat([{ "default": () =>"#),
+        "{output}"
+    );
+    assert!(output.contains(r#"...[[{ "default": () =>"#), "{output}");
+}
 
 #[test]
 fn test_slot_ternary_multiple_named_slots() {
@@ -2076,6 +2245,17 @@ import Component from "test";
 }
 
 #[test]
+fn test_direct_dynamic_slot_precedes_conditional_slot() {
+    let output = compile_astro(
+        r#"<Layout>{false && <i slot={"optional"} />}<div slot={"body"}>Body</div></Layout>"#,
+    );
+    assert!(
+        output.contains("$$maybeRenderHead($$result)}<div>Body</div>"),
+        "{output}"
+    );
+}
+
+#[test]
 fn test_slot_dynamic_slot_attribute() {
     // Dynamic slot name: slot={name}
     let source = r#"---
@@ -2153,14 +2333,21 @@ fn test_slot_element_with_static_name() {
 }
 
 #[test]
-fn test_slot_element_default() {
-    // <slot /> without name should use "default"
-    let source = "<slot />";
-    let output = compile_astro(source);
+fn test_escaped_slot_names() {
+    let output = compile_astro(
+        r#"<slot name="\u0061" /><Layout><i slot="\x61">A</i><b slot="a">B</b></Layout>"#,
+    );
+    assert!(output.contains(r#"$$slots["a"]"#), "{output}");
+    assert!(output.contains("<i>A</i><b>B</b>"), "{output}");
+}
 
-    assert!(
-        output.contains("$$renderSlot") && output.contains("default"),
-        "Default <slot /> should use $$renderSlot with 'default': {output}"
+#[test]
+fn test_slot_element_default() {
+    let output = compile_astro("<slot /><slot name />");
+    assert_eq!(
+        output.matches(r#"$$slots["default"]"#).count(),
+        2,
+        "{output}"
     );
 }
 
@@ -3029,6 +3216,20 @@ import MyComp from './MyComp.astro';
 }
 
 #[test]
+fn test_quoted_component_persist_id() {
+    let output = compile_astro(
+        r#"<Card transition:persist="\u0061" /><Card transition:persist transition:name="\u0061" />"#,
+    );
+    assert_eq!(
+        output
+            .matches(r#""data-astro-transition-persist": "a""#)
+            .count(),
+        2,
+        "{output}"
+    );
+}
+
+#[test]
 fn test_transition_persist_with_transition_name_on_component() {
     // transition:persist + transition:name="counter" on a component.
     let source = r#"---
@@ -3168,6 +3369,17 @@ fn test_async_slot_is_precise_not_file_wide() {
     assert!(
         output.contains("async ($$result"),
         "wrapper should be async: {output}"
+    );
+}
+
+#[test]
+fn test_async_slot_receiver() {
+    let output = compile_astro(
+        r#"<Layout>{(async () => await getName())().then(name => <p slot={name} />)}</Layout>"#,
+    );
+    assert!(
+        output.contains("await (async function $$collectSlots"),
+        "{output}"
     );
 }
 
