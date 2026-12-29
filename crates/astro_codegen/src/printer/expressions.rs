@@ -6,12 +6,24 @@
 //! JavaScript expressions and JSX are interleaved.
 
 use oxc_ast::ast::*;
-use oxc_span::GetSpan;
+use oxc_ast_visit::Visit;
+use oxc_span::{GetSpan, Span};
 
 use super::AstroCodegen;
 use super::AwaitDetector;
 use super::runtime;
 use super::{expr_to_string, gen_to_string};
+
+#[derive(Default)]
+struct ExpressionPositions(Vec<u32>);
+
+impl<'a> Visit<'a> for ExpressionPositions {
+    fn visit_span(&mut self, span: &Span) {
+        if !span.is_empty() {
+            self.0.push(span.start);
+        }
+    }
+}
 
 impl<'a> AstroCodegen<'a> {
     pub(super) fn print_jsx_fragment(&mut self, frag: &JSXFragment<'a>) {
@@ -66,6 +78,7 @@ impl<'a> AstroCodegen<'a> {
                 self.print("(void 0)");
             }
             JSXExpression::Identifier(ident) => {
+                self.add_source_mapping_for_span(ident.span);
                 self.print(ident.name.as_str());
             }
             other => {
@@ -170,8 +183,16 @@ impl<'a> AstroCodegen<'a> {
             }
             Expression::ChainExpression(chain) => {
                 self.add_source_mapping_for_span(expr.span());
-                // Handle optional chaining like arr?.map(x => <JSX>)
-                self.print_chain_expression(chain);
+                match &chain.expression {
+                    ChainElement::CallExpression(call) => self.print_call_expression(call),
+                    ChainElement::StaticMemberExpression(member) => {
+                        self.print_static_member(member)
+                    }
+                    ChainElement::ComputedMemberExpression(member) => {
+                        self.print_computed_member(member)
+                    }
+                    _ => self.print_verbatim_expression(expr),
+                }
             }
             Expression::CallExpression(call) => {
                 self.add_source_mapping_for_span(expr.span());
@@ -243,9 +264,7 @@ impl<'a> AstroCodegen<'a> {
             }
             Expression::StaticMemberExpression(member) => {
                 self.add_source_mapping_for_span(expr.span());
-                self.print_expression(&member.object);
-                self.print(if member.optional { "?." } else { "." });
-                self.print(member.property.name.as_str());
+                self.print_static_member(member);
             }
             Expression::ComputedMemberExpression(member) => {
                 self.add_source_mapping_for_span(expr.span());
@@ -279,6 +298,7 @@ impl<'a> AstroCodegen<'a> {
                                 self.print_expression(p.key.as_expression().unwrap());
                                 self.print("]");
                             } else {
+                                self.add_source_mapping_for_span(p.key.span());
                                 let key_code = gen_to_string(&p.key);
                                 self.print(&key_code);
                             }
@@ -320,16 +340,27 @@ impl<'a> AstroCodegen<'a> {
                 }
                 self.print(")");
             }
-            _ => {
+            _ if expr.is_identifier_reference() || expr.is_literal() => {
                 self.add_source_mapping_for_span(expr.span());
-                // For all other expressions, use regular codegen
-                let code = expr_to_string(expr);
-                // Use multiline-aware print so that each line of the expanded
-                // expression gets a Phase 1 mapping.  Without this, lines like
-                // `1,` / `2,` / `3` from `[1, 2, 3]` would have no Phase 1
-                // token and Phase 2 composition would fail (lookup_token only
-                // searches within a single line).
-                self.print_multiline_with_mappings(&code, expr.span());
+                self.print_multiline_with_mappings(&expr_to_string(expr), expr.span());
+            }
+            _ => self.print_verbatim_expression(expr),
+        }
+    }
+
+    fn print_verbatim_expression(&mut self, expr: &Expression<'a>) {
+        // Reformatting here would invalidate nested spans before Oxc strips TypeScript.
+        let span = expr.span();
+        let start = self.code.len();
+        self.print(span.source_text(self.source_text));
+        if let Some(sm) = &mut self.sourcemap_builder {
+            let mut positions = ExpressionPositions::default();
+            positions.visit_expression(expr);
+            // Oxc visits template quasis before interpolations. Mappings need source order.
+            positions.0.sort_unstable();
+            for pos in positions.0 {
+                let end = start + (pos - span.start) as usize;
+                sm.add_source_mapping(&self.code.as_bytes()[..end], pos);
             }
         }
     }
@@ -364,6 +395,7 @@ impl<'a> AstroCodegen<'a> {
     pub(super) fn print_static_member(&mut self, member: &StaticMemberExpression<'a>) {
         self.print_expression(&member.object);
         self.print(if member.optional { "?." } else { "." });
+        self.add_source_mapping_for_span(member.property.span);
         self.print(member.property.name.as_str());
     }
 
@@ -379,24 +411,6 @@ impl<'a> AstroCodegen<'a> {
             Expression::StaticMemberExpression(member) => self.print_static_member(member),
             Expression::ComputedMemberExpression(member) => self.print_computed_member(member),
             other => self.print_expression(other),
-        }
-    }
-
-    fn print_chain_expression(&mut self, chain: &oxc_ast::ast::ChainExpression<'a>) {
-        match &chain.expression {
-            oxc_ast::ast::ChainElement::CallExpression(call) => {
-                self.print_call_expression(call);
-            }
-            oxc_ast::ast::ChainElement::StaticMemberExpression(member) => {
-                self.print_static_member(member);
-            }
-            oxc_ast::ast::ChainElement::ComputedMemberExpression(member) => {
-                self.print_computed_member(member);
-            }
-            _ => {
-                // TSNonNullExpression, PrivateFieldExpression — use source text fallback
-                self.print_source_span_fallback(chain.span);
-            }
         }
     }
 
@@ -694,6 +708,7 @@ impl<'a> AstroCodegen<'a> {
     }
 
     pub(super) fn print_binding_pattern(&mut self, pattern: &oxc_ast::ast::BindingPattern<'a>) {
+        self.add_source_mapping_for_span(pattern.span());
         if let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = pattern {
             self.print(ident.name.as_str());
         } else {

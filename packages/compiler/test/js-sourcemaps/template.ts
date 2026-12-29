@@ -10,7 +10,7 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 5,
+			column: 6,
 			name: null,
 		});
 	});
@@ -21,7 +21,7 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 6,
+			column: 14,
 			name: null,
 		});
 	});
@@ -32,7 +32,7 @@ describe('js-sourcemaps/template', () => {
 		assert.deepStrictEqual(output, {
 			source: 'index.astro',
 			line: 1,
-			column: 1,
+			column: 11,
 			name: null,
 		});
 	});
@@ -65,7 +65,7 @@ return <div>{ITEMS}</div>
 			source: 'index.astro',
 			name: null,
 			line: 3,
-			column: 12,
+			column: 13,
 		});
 	});
 

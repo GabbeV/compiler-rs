@@ -900,6 +900,25 @@ fn test_sourcemap_deeply_nested_html() {
 // ---------------------------------------------------------------
 
 #[test]
+fn test_sourcemap_nested_template_expressions() {
+    let source = "<p class={prefix +  outer`a ${inner`b ${value()}`} tail`}>{user?.name!}</p>";
+    let result = compile_astro_with_sourcemap(source);
+    let tokens = token_tuples(&result.map);
+
+    for name in ["prefix", "outer", "inner", "value", " tail", "name"] {
+        let column = source.find(name).unwrap() as u32;
+        assert!(
+            tokens.iter().any(|&(line, col, src_line, src_col)| {
+                src_line == 0
+                    && src_col == column
+                    && gen_text_at(&result.code, line, col, name.len()) == name
+            }),
+            "missing mapping for {name}"
+        );
+    }
+}
+
+#[test]
 fn test_sourcemap_attributes_with_expressions() {
     let source = r#"---
 const cls = "active";
